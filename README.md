@@ -29,10 +29,11 @@ ChatCracker 是一个以本地聊天记录为基础的个人记忆与回顾工�
 
 | 来源 | 读取方式 | 环境与范围 |
 | --- | --- | --- |
-| 个人微信 | `--app wechat` | 个人微信 4.x，64 位 Windows，Python 3.14 |
-| 企业微信 | `--app wecom`，也可省略该选项 | 64 位 Windows，已登录的企业微信，Python |
+| 个人微信（Windows） | `scripts/wecomcracker.py ... --app wechat` | 个人微信 4.x，64 位 Windows，Python 3.14 |
+| 个人微信（macOS） | `scripts/chatcracker_mac.py` | 个人微信 4.x（已在 Apple Silicon macOS + 微信 4.2.2 全量 28 库验证），Python 3.9+ |
+| 企业微信（Windows） | `scripts/wecomcracker.py ... --app wecom`（默认） | 64 位 Windows，已登录的企业微信，Python |
 
-只读取当前用户自己的本地记录，使用 Python 标准库与 Windows CNG，不安装第三方 Python 依赖。个人微信使用 SQLCipher 4，企微使用 wxSQLite3；两者共用 `scripts/wecomcracker.py` 入口。
+只读取当前用户自己的本地记录，核心加解密使用 Python 标准库与系统原生加密库（Windows CNG / macOS CommonCrypto），不强制安装第三方 Python 依赖。个人微信使用 SQLCipher 4，企微使用 wxSQLite3。
 
 ## 安装
 
@@ -62,6 +63,23 @@ python scripts/wecomcracker.py search --app wechat --decrypted-dir '<快照目�
 也可以直接告诉 Codex：`使用 $wecomcracker 整理我最近两个月的个人微信，列出带聊天证据的待跟进事项。`
 
 支持自定义数据根目录、逐库密钥验证、已提交 WAL 合并、只读查询和跨分片发送者关联。已在 Windows 微信 4.1.15.51 验证；当前不支持个人微信 3.x。完整说明见 [个人微信读取](references/personal-wechat.md)。
+
+## macOS 个人微信快速开始
+
+支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) macOS 个人微信 4.x（兼容系统自带 Python 3.9+，已在微信 4.2.2 全量 28 库验证）。使用 macOS 原生 CommonCrypto (`CCCrypt`)、Mach VM 子映射扫描（`mach_vm_region_recurse`）与 DTrace PBKDF2 探针备选通道，不修改 `/Applications/WeChat.app`，支持多后端 Zstandard 解码（Python 3.14 `compression.zstd` / `zstandard` / `libzstd` / `zstd` CLI）。
+
+```bash
+python3 scripts/chatcracker_mac.py doctor
+python3 scripts/chatcracker_mac.py discover
+# 一键交互向导（仅创建快照时需要 sudo，后续查询均无需 sudo）
+bash scripts/setup_and_snapshot.sh
+
+python3 scripts/chatcracker_mac.py inspect --decrypted-dir '<快照目录>'
+python3 scripts/chatcracker_mac.py sessions --decrypted-dir '<快照目录>' --keyword '项目'
+python3 scripts/chatcracker_mac.py search --decrypted-dir '<快照目录>' --keyword '待办' --limit 100
+```
+
+离线自测（不访问真实数据）：`python3 scripts/test_chatcracker_mac.py -v`。权限与 SIP 说明见 [macOS 个人微信读取](references/macos-wechat.md)。
 
 ## 只读取自己的本地数据
 

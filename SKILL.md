@@ -9,7 +9,8 @@ description: "读取当前 Windows 用户自己的个人微信或企业微信本
 
 ## 选择客户端
 
-- **个人微信 / WeChat / Weixin**：阅读 [references/personal-wechat.md](references/personal-wechat.md)，在同一个 `scripts/wecomcracker.py` 入口的子命令后添加 `--app wechat`。需要 64 位 Windows 和 Python 3.14；运行中的客户端为 `Weixin.exe`，账号数据库目录为 `db_storage`。
+- **个人微信（Windows）/ WeChat / Weixin**：阅读 [references/personal-wechat.md](references/personal-wechat.md)，在同一个 `scripts/wecomcracker.py` 入口的子命令后添加 `--app wechat`。需要 64 位 Windows 和 Python 3.14；运行中的客户端为 `Weixin.exe`，账号数据库目录为 `db_storage`。
+- **个人微信（macOS）**：阅读 [references/macos-wechat.md](references/macos-wechat.md)，使用独立入口 `scripts/chatcracker_mac.py`（兼容 macOS 自带 Python 3.9+，调用原生 CommonCrypto、`mach_vm_region_recurse` 与 DTrace 备选通道，绝不原地修改 `/Applications/WeChat.app`）。
 - **企业微信 / WeCom**：使用下述流程；不带 `--app` 的现有命令保持企微行为。客户端为 `WXWork.exe`，数据库目录为 `Data`。
 
 不要只按修改时间猜测多个账号；列出候选，让用户明确账号。个人微信密钥必须通过所选目录的 SQLCipher HMAC 校验。
