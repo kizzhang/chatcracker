@@ -98,6 +98,8 @@ def decode_content(value: object) -> Tuple[str, str]:
     if value.startswith(b'\x28\xb5\x2f\xfd'):
         decompressed, zstatus = crypto.decompress_zstd(value, max_output=ZSTD_MAX_OUTPUT)
         if decompressed is None:
+            if zstatus == 'zstd_unavailable':
+                raise RuntimeError('个人微信压缩消息需要 Zstandard 解码后端：pip3 install --user zstandard、brew install zstd，或使用 Python 3.14')
             return '', zstatus
         value = decompressed
         status = zstatus

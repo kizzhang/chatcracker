@@ -131,13 +131,17 @@ else
     --pid "$WX_PID" \
     --db-dir "$DB_DIR" \
     --out-dir "$SNAP_DIR" \
-    --timeout 120 \
-    --allow-core-only
+    --timeout 120
 fi
 
 echo ""
 echo "正在以普通用户权限执行不可变快照完整性校验..."
 python3 "$CLI" inspect --decrypted-dir "$SNAP_DIR" >/dev/null
+COMPLETE="$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("complete")).lower())' "$SNAP_DIR/snapshot_manifest.json")"
+if [ "$COMPLETE" != "true" ]; then
+  echo "快照不完整（complete=false），未覆盖全部数据库，不能作为全量快照使用。" >&2
+  exit 1
+fi
 
 echo ""
 echo "============================================================"

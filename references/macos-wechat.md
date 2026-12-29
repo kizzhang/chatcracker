@@ -79,8 +79,8 @@ macOS 的 TCC 隐私框架默认禁止外部应用和终端读取 `~/Library/Con
 
 如果当前 Mac（如自带 Python 3.9）未安装任何 Zstd 后端：
 - **所有未压缩的普通文字聊天记录仍可正常解密与读取**；
-- 压缩消息会被诚实标注为 `zstd_unavailable` 并计入 `zstd_unavailable_messages`，绝不会伪造正文或崩溃；
-- 后续只要安装 `zstandard` 或 `brew install zstd`，直接重新查询**同一个已有快照**即可解出全部压缩正文，无需重新解密！
+- 查询遇到压缩消息时会报错停止，并提示安装 Zstandard 解码后端（`pip3 install --user zstandard`、`brew install zstd` 或使用 Python 3.14），避免静默遗漏压缩正文；
+- 安装好后端后，直接重新查询**同一个已有快照**即可解出全部压缩正文，无需重新解密。
 
 ## 4. 快照一致性与校验机制
 

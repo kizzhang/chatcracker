@@ -15,6 +15,10 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
+
+if sys.platform != 'darwin':
+    raise unittest.SkipTest('macOS only')
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -205,10 +209,14 @@ class ChatCrackerMacTests(unittest.TestCase):
         ):
             self.assertNotIn('secret123', queries.redact(sample))
         self.assertEqual(queries.decode_content(b'\xff\x00')[1], 'binary_unresolved')
-        # Fake zstd magic frame — must not crash regardless of zstd backend availability
-        text, status = queries.decode_content(b'\x28\xb5\x2f\xfd\x00\x00')
-        self.assertEqual(text, '')
-        self.assertIn(status, ('zstd_unavailable', 'zstd_unresolved'))
+        # Fake zstd magic frame — fails closed if no zstd backend, otherwise unresolved
+        if crypto.detect_zstd_backend() == 'none':
+            with self.assertRaises(RuntimeError):
+                queries.decode_content(b'\x28\xb5\x2f\xfd\x00\x00')
+        else:
+            text, status = queries.decode_content(b'\x28\xb5\x2f\xfd\x00\x00')
+            self.assertEqual(text, '')
+            self.assertEqual(status, 'zstd_unresolved')
         # Real Zstd round-trip when zstandard backend is installed
         if crypto.detect_zstd_backend() == 'zstandard':
             import zstandard
@@ -219,6 +227,11 @@ class ChatCrackerMacTests(unittest.TestCase):
             self.assertIn('会议安排：下周三确认方案 👋', decoded)
             self.assertNotIn('secret123', decoded)
             self.assertIn('[REDACTED]', decoded)
+
+    def test_missing_zstd_backend_fails_closed(self):
+        with unittest.mock.patch.object(crypto, 'decompress_zstd', return_value=(None, 'zstd_unavailable')):
+            with self.assertRaises(RuntimeError):
+                queries.decode_content(b'\x28\xb5\x2f\xfd' + b'\x00' * 8)
 
     def test_end_to_end_decrypt_inspect_and_queries(self):
         with tempfile.TemporaryDirectory() as raw:
