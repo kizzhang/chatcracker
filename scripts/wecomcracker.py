@@ -1272,6 +1272,12 @@ def search_messages(args: argparse.Namespace) -> int:
     return 0
 
 
+def image_not_supported_for_wecom(args: argparse.Namespace) -> int:
+    raise NotImplementedError(
+        "企业微信暂不支持 image 图片按需解密；个人微信 4.x 请添加 --app wechat"
+    )
+
+
 def bounded_positive_int(value: str, maximum: int = 10_000) -> int:
     try:
         parsed = int(value)
@@ -1405,8 +1411,59 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     search_parser.set_defaults(handler=search_messages)
+
+    image_parser = subparsers.add_parser(
+        "image", help="按需列出或解密个人微信 4.x 图片附件（仅 --app wechat）"
+    )
+    image_parser.add_argument("--decrypted-dir", help="明文快照目录（与 --dat 二选一）")
+    image_parser.add_argument("--conversation-id", help="会话 ID 或 32 位会话哈希（快照模式必填）")
+    image_parser.add_argument("--local-id", type=nonnegative_int, help="可选：指定图片消息的 local_id")
+    image_parser.add_argument("--message-id", help="可选：精确指定 shard:table:local_id 消息标识")
+    image_parser.add_argument("--since", type=nonnegative_int, help="起始 Unix 秒时间戳（包含）")
+    image_parser.add_argument("--until", type=nonnegative_int, help="结束 Unix 秒时间戳（包含）")
+    image_parser.add_argument(
+        "--limit",
+        type=lambda v: bounded_positive_int(v, maximum=1000),
+        help="最多列出或解密的图片消息数（1-1000；--list 默认 20，解密默认 1）",
+    )
+    image_parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="仅列出匹配的图片消息和元数据，不执行解密、不写文件",
+    )
+    image_parser.add_argument("--dat", help="直接解密单个本地 .dat 图片文件路径（无需明文快照）")
+    image_parser.add_argument(
+        "--account-dir",
+        help="可选：个人微信账号目录（含 msg/attach）；默认从快照清单或 .dat 路径自动推导",
+    )
+    image_parser.add_argument(
+        "--kvcomm-dir",
+        help="可选：覆盖本地 xwechat kvcomm 统计目录位置",
+    )
+    image_parser.add_argument(
+        "--wxid",
+        help="可选：覆盖用于 V2 图片密钥派生的账号 ID（默认从账号目录名自动推导）",
+    )
+    image_parser.add_argument(
+        "--prefer",
+        choices=("best", "hd", "mid", "thumb"),
+        default="best",
+        help="优先清晰度变体：best（默认，hd > big > mid > thumb）、hd、mid、thumb",
+    )
+    image_parser.add_argument(
+        "--raw-wxgf",
+        action="store_true",
+        help="遇到微信 WXGF（HEVC）图片时不调用 ffmpeg 转码，直接输出原始 .wxgf",
+    )
+    image_parser.add_argument(
+        "--out-dir",
+        help="明文图片输出目录（解密模式必填，必须尚不存在且与源目录、快照目录分离）",
+    )
+    image_parser.set_defaults(handler=image_not_supported_for_wecom)
+
     for command_parser in (discover_parser, doctor_parser, decrypt_parser,
-                           inspect_parser, sessions_parser, messages_parser, search_parser):
+                           inspect_parser, sessions_parser, messages_parser, search_parser, image_parser):
         command_parser.add_argument(
             "--app", choices=("wecom", "wechat"), default="wecom",
             help="客户端：wecom 企业微信（默认），wechat 个人微信 4.x",

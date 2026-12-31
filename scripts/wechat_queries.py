@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import sqlite3
 import struct
 import winreg
@@ -344,14 +345,34 @@ def dispatch(args):
                 zstd_available = False
             with backend.wc.WindowsAesCbc() as aes:
                 backend.cng256_test(aes)
+            import wechat_images
+            with wechat_images.WindowsAesEcb() as aes_ecb:
+                wechat_images.cng_ecb_self_test(aes_ecb)
             # An elevated shell cannot scan same-session processes; report it instead of
             # aborting the whole diagnostic (as the WeCom doctor does).
             elevated = bool(backend.wc.shell32.IsUserAnAdmin())
             weixin_count = None if elevated else len(backend.pids())
-            backend.emit(success=True, app='wechat', windows=platform.platform(), python=platform.python_version(), python_64_bit=struct.calcsize('P') == 8, stdlib_zstd=zstd_available, cng_aes256_self_test='ok', elevated=elevated, same_session_weixin_process_count=weixin_count, sources=sources)
+            backend.emit(
+                success=True,
+                app='wechat',
+                windows=platform.platform(),
+                python=platform.python_version(),
+                python_64_bit=struct.calcsize('P') == 8,
+                stdlib_zstd=zstd_available,
+                cng_aes256_self_test='ok',
+                cng_aes128_ecb_self_test='ok',
+                ffmpeg_available=bool(shutil.which('ffmpeg')),
+                kvcomm_stat_files_found=len(wechat_images.kvcomm_stat_files()),
+                elevated=elevated,
+                same_session_weixin_process_count=weixin_count,
+                sources=sources,
+            )
         return 0
     if args.command == 'decrypt':
         return backend.snapshot(args)
+    if args.command == 'image':
+        import wechat_images
+        return wechat_images.dispatch(args)
     directory = Path(args.decrypted_dir).resolve()
     if args.command == 'sessions':
         return query_sessions(args, directory)

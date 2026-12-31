@@ -56,6 +56,31 @@ python scripts/wecomcracker.py search --app wechat --decrypted-dir '<快照>' --
 - `message/message_*.db` 与 `biz_message_*.db` 的 `Msg_<MD5(username)>` 保存消息。
 - 发送者编号必须关联**消息所在分片**的 `Name2Id.rowid`，不可套用其他库的编号。
 - `message_content`、`compress_content` 可能为 UTF-8 或 Zstandard；复合 `local_type` 的低 32 位表示基础类型。
-- 收藏、朋友圈和媒体数据库随快照保留；消息查询命令不自动转写语音、识别图片或读取附件。
+- 收藏、朋友圈和媒体数据库随快照保留；常规 `messages`/`search` 查询不自动转写语音、识别图片或读取附件。
+
+## 按需查看图片
+
+个人微信 4.x 将本地图片以加密 `.dat` 文件保存在 `<账号目录>\msg\attach\<会话哈希>\<YYYY-MM>\Img\`（常见变体：`_h.dat` 高清原图、`.dat` 常规图、`_b.dat` 大图、`_t.dat` 缩略图）。仅在用户明确需要查看某条图片消息时，使用 `image --app wechat` 按需解密到全新独立目录：
+
+```powershell
+# 1. 先列出某会话中的图片消息及元数据（不解密、不写文件）
+python scripts/wecomcracker.py image --app wechat `
+  --decrypted-dir '<快照>' --conversation-id '<username 或会话哈希>' --list --limit 20
+
+# 2. 按需解密指定消息的图片到全新输出目录（默认自动优先高清变体）
+python scripts/wecomcracker.py image --app wechat `
+  --decrypted-dir '<快照>' --conversation-id '<username 或会话哈希>' `
+  --local-id 42 --out-dir '<源目录和快照目录以外的全新目录>'
+
+# 3. 也可直接解密单个本地 .dat 文件（无需明文快照）
+python scripts/wecomcracker.py image --app wechat `
+  --dat '<账号目录>\msg\attach\<会话哈希>\2026-12\Img\<文件名>.dat' `
+  --out-dir '<全新输出目录>'
+```
+
+- **支持的格式**：支持微信 4.x V2（`07 08 V2 08 07`）、V1（`07 08 V1 08 07`）、旧版单字节 XOR 及明文图片（JPEG/PNG/GIF/WebP/BMP/WXGF）。
+- **离线密钥派生**：V2 图片密钥仅通过当前 Windows 用户的本地 `xwechat` `kvcomm` 统计文件与账号目录名在进程内存中离线派生，无需扫描 `Weixin.exe` 内存；派生出的密钥与 UIN 绝不打印、记录或落盘。若快照清单中的 `source` 不可用，可显式传入 `--account-dir`（及罕见自定义环境下的 `--kvcomm-dir` / `--wxid`）。
+- **WXGF（HEVC）转码**：部分微信 4.x 图片解密后为微信私有 `wxgf`（HEVC）容器。若系统 `PATH` 中存在 `ffmpeg`（可通过 `doctor --app wechat` 的 `ffmpeg_available` 检查），脚本会自动定位主 RGB 帧并转为 PNG；未安装 `ffmpeg` 时会明确提示，或可添加 `--raw-wxgf` 输出原始 `.wxgf`。
+- **安全边界**：`--out-dir` 必须尚不存在，且不得位于源账号目录、明文快照目录或其祖先目录下，也不得经过重解析点；先写入临时目录，校验后再原子发布。
 
 做工作生活回顾时，先明确日期和时区，优先检查本人参与的对话与点名事项。群公告、推送和转发并不自动构成本人的承诺。核对后续回复后再区分完成、取消、替代和未确认事项，证据保留会话、时间和消息来源 ID。不要把沉默判定为完成，也不要把聊天中的提议写成已经达成的结果。
