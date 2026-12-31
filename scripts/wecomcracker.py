@@ -22,6 +22,7 @@ import platform
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import sys
 import time
@@ -110,6 +111,8 @@ kernel32.GetCurrentProcessId.argtypes = []
 kernel32.GetCurrentProcessId.restype = wt.DWORD
 kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
 kernel32.ProcessIdToSessionId.restype = wt.BOOL
+kernel32.GetDriveTypeW.argtypes = [wt.LPCWSTR]
+kernel32.GetDriveTypeW.restype = wt.UINT
 shell32.IsUserAnAdmin.argtypes = []
 shell32.IsUserAnAdmin.restype = wt.BOOL
 
@@ -805,29 +808,147 @@ def sqlite_quick_check(path: Path) -> str:
         connection.close()
 
 
+LOCAL_DRIVE_TYPES = {2, 3, 5, 6}  # REMOVABLE, FIXED, CDROM, RAMDISK
+
+
+def _is_unsupported_output_namespace(path: Path) -> bool:
+    raw = str(path)
+    if len(raw) >= 2 and raw[:2] in ("\\\\", "//", "\\/", "/\\"):
+        return True
+    drive = path.drive
+    if drive and (drive.startswith("\\\\") or drive.startswith("//")):
+        return True
+    return False
+
+
+def _is_local_drive_path(path: Path) -> bool:
+    """Return True only when ``path`` resolves to a local (non-network) drive."""
+    if _is_unsupported_output_namespace(path):
+        return False
+    abs_path = path.absolute()
+    drive = abs_path.drive
+    if len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+        return False
+    drive_type = int(kernel32.GetDriveTypeW(drive + "\\"))
+    return drive_type in LOCAL_DRIVE_TYPES
+
+
+def _canonical_local_path(path: Path) -> Path:
+    raw = str(path)
+    if re.match(r"^\\\\\?\\[A-Za-z]:\\", raw):
+        return Path(raw[4:])
+    return path
+
+
+def _is_reparse_path(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return False
+    return (
+        stat.S_ISLNK(st.st_mode)
+        or (hasattr(path, "is_junction") and path.is_junction())
+        or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    )
+
+
 def _has_reparse_component(path: Path) -> bool:
-    current = path.absolute()
-    while True:
-        if current.exists():
-            attributes = getattr(current.stat(), "st_file_attributes", 0)
-            if current.is_symlink() or attributes & 0x400:
-                return True
-        if current.parent == current:
-            return False
-        current = current.parent
+    """Inspect every lexical and normalized component along ``path`` without following links/junctions.
+
+    Walks ``path.absolute()`` using a directory stack so ``..`` pops back to the
+    parent (clearing any missing-directory marker once popped above it), catching
+    both pre-``..`` reparse points (e.g. ``junc\\..\\safe``) and post-``..`` targets
+    (e.g. ``missing\\..\\junc\\out`` or ``..\\junc\\out``). Fails closed
+    (``ValueError``) on permission or I/O errors for any reachable existing ancestor.
+    """
+    abs_path = _canonical_local_path(path).absolute()
+    parts = abs_path.parts
+    if not parts:
+        return False
+
+    def _check_existing(comp: Path) -> bool | None:
+        try:
+            st = os.lstat(comp)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise ValueError(f"无法验证路径祖先目录的权限或重解析点状态：{comp}") from exc
+        return bool(stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400))
+
+    stack: list[str] = [parts[0]]
+    root_res = _check_existing(Path(parts[0]))
+    if root_res is True:
+        return True
+    missing_depth: int | None = 1 if root_res is None else None
+
+    for part in parts[1:]:
+        if part == ".":
+            continue
+        if part == "..":
+            if len(stack) > 1:
+                stack.pop()
+                if missing_depth is not None and len(stack) < missing_depth:
+                    missing_depth = None
+            continue
+        stack.append(part)
+        if missing_depth is not None:
+            continue
+        comp = Path(stack[0]).joinpath(*stack[1:])
+        res = _check_existing(comp)
+        if res is True:
+            return True
+        if res is None:
+            missing_depth = len(stack)
+    return False
+
+
+def _same_existing_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def assert_safe_output(db_dir: Path, out_dir: Path) -> None:
-    source = db_dir.resolve()
-    output = out_dir.resolve(strict=False)
+    if _is_unsupported_output_namespace(out_dir) or not _is_local_drive_path(out_dir):
+        raise ValueError(
+            "输出路径不支持 Windows 扩展命名空间、设备路径或网络共享/映射驱动器"
+        )
+    if _has_reparse_component(out_dir):
+        raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
+    source = _canonical_local_path(db_dir).resolve()
+    normalized_out = Path(os.path.normpath(str(out_dir.absolute())))
+    output = normalized_out.resolve(strict=False)
     if source == output or source in output.parents or output in source.parents:
         raise ValueError(
             "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
         )
-    if out_dir.exists():
+    # Also verify existing filesystem identity (handles drive/namespace aliases).
+    cursor = normalized_out
+    while True:
+        if cursor.exists() and _same_existing_path(cursor, source):
+            raise ValueError(
+                "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
+            )
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    src_cursor = source
+    while True:
+        if normalized_out.exists() and _same_existing_path(normalized_out, src_cursor):
+            raise ValueError(
+                "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
+            )
+        if src_cursor.parent == src_cursor:
+            break
+        src_cursor = src_cursor.parent
+    try:
+        os.lstat(normalized_out)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    if exists or out_dir.exists():
         raise FileExistsError(f"输出路径已存在；请选择一个全新目录：{out_dir}")
-    if _has_reparse_component(out_dir.parent):
-        raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
 
 
 def collect_nonempty_wals(
@@ -1272,6 +1393,12 @@ def search_messages(args: argparse.Namespace) -> int:
     return 0
 
 
+def image_not_supported_for_wecom(args: argparse.Namespace) -> int:
+    raise NotImplementedError(
+        "企业微信暂不支持 image 图片按需解密；个人微信 4.x 请添加 --app wechat"
+    )
+
+
 def bounded_positive_int(value: str, maximum: int = 10_000) -> int:
     try:
         parsed = int(value)
@@ -1405,8 +1532,59 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     search_parser.set_defaults(handler=search_messages)
+
+    image_parser = subparsers.add_parser(
+        "image", help="按需列出或解密个人微信 4.x 图片附件（仅 --app wechat）"
+    )
+    image_parser.add_argument("--decrypted-dir", help="明文快照目录（与 --dat 二选一）")
+    image_parser.add_argument("--conversation-id", help="会话 ID 或 32 位会话哈希（快照模式必填）")
+    image_parser.add_argument("--local-id", type=nonnegative_int, help="可选：指定图片消息的 local_id")
+    image_parser.add_argument("--message-id", help="可选：精确指定 shard:table:local_id 消息标识")
+    image_parser.add_argument("--since", type=nonnegative_int, help="起始 Unix 秒时间戳（包含）")
+    image_parser.add_argument("--until", type=nonnegative_int, help="结束 Unix 秒时间戳（包含）")
+    image_parser.add_argument(
+        "--limit",
+        type=lambda v: bounded_positive_int(v, maximum=1000),
+        help="最多列出或解密的图片消息数（1-1000；--list 默认 20，解密默认 1）",
+    )
+    image_parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="仅列出匹配的图片消息和元数据，不执行解密、不写文件",
+    )
+    image_parser.add_argument("--dat", help="直接解密单个本地 .dat 图片文件路径（无需明文快照）")
+    image_parser.add_argument(
+        "--account-dir",
+        help="可选：个人微信账号目录（含 msg/attach）；默认从快照清单或 .dat 路径自动推导",
+    )
+    image_parser.add_argument(
+        "--kvcomm-dir",
+        help="可选：覆盖本地 xwechat kvcomm 统计目录位置",
+    )
+    image_parser.add_argument(
+        "--wxid",
+        help="可选：覆盖用于 V2 图片密钥派生的账号 ID（默认从账号目录名自动推导）",
+    )
+    image_parser.add_argument(
+        "--prefer",
+        choices=("best", "hd", "mid", "thumb"),
+        default="best",
+        help="优先清晰度变体：best（默认，hd > big > mid > thumb）、hd、mid、thumb",
+    )
+    image_parser.add_argument(
+        "--raw-wxgf",
+        action="store_true",
+        help="遇到微信 WXGF（HEVC）图片时不调用 ffmpeg 转码，直接输出原始 .wxgf",
+    )
+    image_parser.add_argument(
+        "--out-dir",
+        help="明文图片输出目录（解密模式必填，必须尚不存在且与源目录、快照目录分离）",
+    )
+    image_parser.set_defaults(handler=image_not_supported_for_wecom)
+
     for command_parser in (discover_parser, doctor_parser, decrypt_parser,
-                           inspect_parser, sessions_parser, messages_parser, search_parser):
+                           inspect_parser, sessions_parser, messages_parser, search_parser, image_parser):
         command_parser.add_argument(
             "--app", choices=("wecom", "wechat"), default="wecom",
             help="客户端：wecom 企业微信（默认），wechat 个人微信 4.x",

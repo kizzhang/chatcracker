@@ -57,11 +57,12 @@ python scripts/wecomcracker.py discover --app wechat
 python scripts/wecomcracker.py decrypt --app wechat --db-dir '<账号目录>\db_storage' --out-dir '<全新快照目录>'
 python scripts/wecomcracker.py sessions --app wechat --decrypted-dir '<快照目录>' --keyword '项目'
 python scripts/wecomcracker.py search --app wechat --decrypted-dir '<快照目录>' --keyword '待办' --limit 100
+python scripts/wecomcracker.py image --app wechat --decrypted-dir '<快照目录>' --conversation-id '<会话 ID>' --list
 ```
 
 也可以直接告诉 Codex：`使用 $wecomcracker 整理我最近两个月的个人微信，列出带聊天证据的待跟进事项。`
 
-支持自定义数据根目录、逐库密钥验证、已提交 WAL 合并、只读查询和跨分片发送者关联。已在 Windows 微信 4.1.15.51 验证；当前不支持个人微信 3.x。完整说明见 [个人微信读取](references/personal-wechat.md)。
+支持自定义数据根目录、逐库密钥验证、已提交 WAL 合并、只读查询、跨分片发送者关联，以及个人微信 4.x 本地 `.dat` 图片按需解密（V2/V1/XOR，含可选 `ffmpeg` 的 `wxgf` 转 PNG）。已在 Windows 微信 4.1.15.51 验证；当前不支持个人微信 3.x 数据库解密。完整说明见 [个人微信读取](references/personal-wechat.md)。
 
 ## 只读取自己的本地数据
 

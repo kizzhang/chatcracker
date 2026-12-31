@@ -89,7 +89,7 @@ python scripts/wecomcracker.py search `
   --decrypted-dir '<快照目录>' --keyword '待办' --limit 100
 ```
 
-使用 Unix 秒格式的 `--since` 和 `--until` 限定消息时间范围。添加 `--conversation-id` 可将搜索限制在单个会话内。
+使用 Unix 秒格式的 `--since` 和 `--until` 限定消息时间范围。添加 `--conversation-id` 可将搜索限制在单个会话内。仅在用户明确需要查看个人微信图片消息时，可按 [references/personal-wechat.md](references/personal-wechat.md) 使用 `image --app wechat` 按需列出或解密对应 `.dat` 图片到独立的新目录。
 
 需要关联会话、发送者、消息或附件元数据，或者要把聊天转换为有证据支持的任务时，阅读 [references/data-model.md](references/data-model.md)。
 

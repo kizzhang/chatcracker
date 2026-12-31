@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import sqlite3
+import stat
 import struct
 import winreg
 
@@ -183,27 +184,78 @@ def discover(data_root=None):
     return sorted(found)
 
 
-def snapshot_status(directory):
+# Upper bound on snapshot_manifest.json (matches ZSTD_MAX_OUTPUT; holds >100k table schemas).
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+
+
+def load_snapshot_manifest(directory, *, reject_reparse=False):
+    """Read and validate ``snapshot_manifest.json`` within a strict byte cap."""
     path = directory / 'snapshot_manifest.json'
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError('缺少 snapshot_manifest.json；请先创建经过校验的个人微信快照') from exc
+    attrs = getattr(st, 'st_file_attributes', 0)
+    if reject_reparse and (stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400)):
+        raise ValueError('快照清单为不受支持的重解析点，无法确认快照完整性')
     if not path.is_file():
         raise ValueError('缺少 snapshot_manifest.json；请先创建经过校验的个人微信快照')
-    manifest = json.loads(path.read_text('utf-8'))
+    try:
+        with path.open('rb') as stream:
+            fst = os.fstat(stream.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError('snapshot_manifest.json 不是普通文件')
+            if fst.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
+            chunks = []
+            total = 0
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_MANIFEST_BYTES:
+                    raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
+                chunks.append(chunk)
+            raw = b''.join(chunks)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError('无法读取 snapshot_manifest.json') from exc
+    try:
+        manifest = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('snapshot_manifest.json 格式无效') from exc
+    if not isinstance(manifest, dict):
+        raise ValueError('snapshot_manifest.json 根节点必须为 JSON 对象')
+    return manifest
+
+
+def snapshot_status(directory, *, manifest=None):
+    if manifest is None:
+        manifest = load_snapshot_manifest(directory)
     if manifest.get('format') != 'wechat-local-snapshot-v1' or not manifest.get('success') or manifest.get('failed'):
         raise ValueError('拒绝查询失败或不匹配的个人微信快照')
     return {key: manifest.get(key) for key in ('complete', 'wal_processed', 'finished_at', 'cross_database_atomic')}
 
 
-def db_root(directory):
+def db_root(directory, *, manifest=None):
     root = directory / 'db'
     if not is_account_db(root):
         raise ValueError('个人微信快照缺少 db/contact、db/session 或 db/message')
     # The snapshot is immutable; the set of decrypted databases must still match the
     # manifest. A dropped shard would otherwise be silently read as missing history
     # while the snapshot still reports complete, and an added file as genuine data.
-    manifest = json.loads((directory / 'snapshot_manifest.json').read_text('utf-8'))
+    if manifest is None:
+        manifest = load_snapshot_manifest(directory)
+    databases = manifest.get('databases', [])
+    if not isinstance(databases, list):
+        raise ValueError('快照清单中的 databases 字段格式无效')
     resolved_root = root.resolve()
     listed = set()
-    for item in manifest.get('databases', []):
+    for item in databases:
+        if not isinstance(item, dict) or not isinstance(item.get('relative_path'), str) or not item['relative_path']:
+            raise ValueError('快照清单中的数据库条目格式无效')
         path = (root / item['relative_path']).resolve()
         if resolved_root not in path.parents:
             raise ValueError('快照清单中的数据库路径超出 db 目录')
@@ -236,8 +288,9 @@ def identities(root):
 
 
 def query_sessions(args, directory):
-    status = snapshot_status(directory)
-    root = db_root(directory)
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     names, hashes = identities(root)
     conversations = {}
     for shard in shards(root):
@@ -259,8 +312,9 @@ def query_sessions(args, directory):
 
 
 def query_messages(args, directory):
-    status = snapshot_status(directory)
-    root = db_root(directory)
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     names, hashes = identities(root)
     conversation = getattr(args, 'conversation_id', None)
     chat_hash = conversation if conversation and re.fullmatch(r'[a-f0-9]{32}', conversation) else (hashlib.md5(conversation.encode()).hexdigest() if conversation else None)
@@ -344,22 +398,42 @@ def dispatch(args):
                 zstd_available = False
             with backend.wc.WindowsAesCbc() as aes:
                 backend.cng256_test(aes)
+            import wechat_images
+            with wechat_images.WindowsAesEcb() as aes_ecb:
+                wechat_images.cng_ecb_self_test(aes_ecb)
             # An elevated shell cannot scan same-session processes; report it instead of
             # aborting the whole diagnostic (as the WeCom doctor does).
             elevated = bool(backend.wc.shell32.IsUserAnAdmin())
             weixin_count = None if elevated else len(backend.pids())
-            backend.emit(success=True, app='wechat', windows=platform.platform(), python=platform.python_version(), python_64_bit=struct.calcsize('P') == 8, stdlib_zstd=zstd_available, cng_aes256_self_test='ok', elevated=elevated, same_session_weixin_process_count=weixin_count, sources=sources)
+            backend.emit(
+                success=True,
+                app='wechat',
+                windows=platform.platform(),
+                python=platform.python_version(),
+                python_64_bit=struct.calcsize('P') == 8,
+                stdlib_zstd=zstd_available,
+                cng_aes256_self_test='ok',
+                cng_aes128_ecb_self_test='ok',
+                ffmpeg_available=bool(wechat_images.resolve_ffmpeg()),
+                kvcomm_stat_files_found=len(wechat_images.kvcomm_stat_files()),
+                elevated=elevated,
+                same_session_weixin_process_count=weixin_count,
+                sources=sources,
+            )
         return 0
     if args.command == 'decrypt':
         return backend.snapshot(args)
+    if args.command == 'image':
+        import wechat_images
+        return wechat_images.dispatch(args)
     directory = Path(args.decrypted_dir).resolve()
     if args.command == 'sessions':
         return query_sessions(args, directory)
     if args.command in ('messages', 'search'):
         return query_messages(args, directory)
-    status = snapshot_status(directory)
-    root = db_root(directory)
-    manifest = json.loads((directory / 'snapshot_manifest.json').read_text('utf-8'))
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     records = []
     for item in manifest['databases']:
         relative = item['relative_path']
