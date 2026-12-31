@@ -110,6 +110,8 @@ kernel32.GetCurrentProcessId.argtypes = []
 kernel32.GetCurrentProcessId.restype = wt.DWORD
 kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
 kernel32.ProcessIdToSessionId.restype = wt.BOOL
+kernel32.GetDriveTypeW.argtypes = [wt.LPCWSTR]
+kernel32.GetDriveTypeW.restype = wt.UINT
 shell32.IsUserAnAdmin.argtypes = []
 shell32.IsUserAnAdmin.restype = wt.BOOL
 
@@ -805,14 +807,34 @@ def sqlite_quick_check(path: Path) -> str:
         connection.close()
 
 
+LOCAL_DRIVE_TYPES = {2, 3, 5, 6}  # REMOVABLE, FIXED, CDROM, RAMDISK
+
+
 def _is_unsupported_output_namespace(path: Path) -> bool:
     raw = str(path)
-    return raw.startswith("\\\\") or raw.startswith("//")
+    if len(raw) >= 2 and raw[:2] in ("\\\\", "//", "\\/", "/\\"):
+        return True
+    drive = path.drive
+    if drive and (drive.startswith("\\\\") or drive.startswith("//")):
+        return True
+    return False
+
+
+def _is_local_drive_path(path: Path) -> bool:
+    """Return True only when ``path`` resolves to a local (non-network) drive."""
+    if _is_unsupported_output_namespace(path):
+        return False
+    abs_path = path.absolute()
+    drive = abs_path.drive
+    if len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+        return False
+    drive_type = int(kernel32.GetDriveTypeW(drive + "\\"))
+    return drive_type in LOCAL_DRIVE_TYPES
 
 
 def _canonical_local_path(path: Path) -> Path:
     raw = str(path)
-    if raw.startswith("\\\\?\\") and not raw.upper().startswith("\\\\?\\UNC\\"):
+    if re.match(r"^\\\\\?\\[A-Za-z]:\\", raw):
         return Path(raw[4:])
     return path
 
@@ -855,9 +877,9 @@ def _same_existing_path(a: Path, b: Path) -> bool:
 
 
 def assert_safe_output(db_dir: Path, out_dir: Path) -> None:
-    if _is_unsupported_output_namespace(out_dir):
+    if _is_unsupported_output_namespace(out_dir) or not _is_local_drive_path(out_dir):
         raise ValueError(
-            "输出路径不支持 Windows 扩展命名空间、设备路径或网络共享路径"
+            "输出路径不支持 Windows 扩展命名空间、设备路径或网络共享/映射驱动器"
         )
     if _has_reparse_component(out_dir):
         raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
