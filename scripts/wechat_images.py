@@ -490,6 +490,26 @@ def _validate_gif(data: bytes) -> bool:
     return False
 
 
+def _is_valid_vp8_payload(data: bytes, offset: int, size: int) -> bool:
+    if size < 10 or offset + size > len(data):
+        return False
+    # RFC 6386 §9.1 / RFC 9649: WebP VP8 chunks must be keyframes with start code 9d 01 2a.
+    if (data[offset] & 0x01) != 0 or data[offset + 3 : offset + 6] != b"\x9d\x01\x2a":
+        return False
+    w_raw, h_raw = struct.unpack_from("<HH", data, offset + 6)
+    return (w_raw & 0x3FFF) > 0 and (h_raw & 0x3FFF) > 0
+
+
+def _is_valid_vp8l_payload(data: bytes, offset: int, size: int) -> bool:
+    if size < 8 or offset + size > len(data):
+        return False
+    # RFC 9649 §3.4: 0x2F signature followed by 32-bit header with 3-bit version == 0.
+    if data[offset] != 0x2F:
+        return False
+    header_bits = struct.unpack_from("<I", data, offset + 1)[0]
+    return (header_bits >> 29) == 0
+
+
 def _validate_webp(data: bytes) -> bool:
     if len(data) < 20 or not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
         return False
@@ -509,8 +529,14 @@ def _validate_webp(data: bytes) -> bool:
         padded_end = cend + (csize & 1)
         if padded_end > limit:
             return False
-        # VP8X is only an extended metadata header; require actual frame/image data.
-        if (fourcc == b"VP8 " and csize >= 10) or (fourcc == b"VP8L" and csize >= 8):
+        # VP8X is only an extended metadata header; require valid frame/image data.
+        if fourcc == b"VP8 ":
+            if not _is_valid_vp8_payload(data, pos + 8, csize):
+                return False
+            has_image_payload = True
+        elif fourcc == b"VP8L":
+            if not _is_valid_vp8l_payload(data, pos + 8, csize):
+                return False
             has_image_payload = True
         elif fourcc == b"ANMF":
             if csize < 24:
@@ -530,7 +556,13 @@ def _validate_webp(data: bytes) -> bool:
                 sub_padded_end = sub_end + (sub_size & 1)
                 if sub_padded_end > cend:
                     return False
-                if (sub_fourcc == b"VP8 " and sub_size >= 10) or (sub_fourcc == b"VP8L" and sub_size >= 8):
+                if sub_fourcc == b"VP8 ":
+                    if not _is_valid_vp8_payload(data, sub_pos + 8, sub_size):
+                        return False
+                    frame_has_payload = True
+                elif sub_fourcc == b"VP8L":
+                    if not _is_valid_vp8l_payload(data, sub_pos + 8, sub_size):
+                        return False
                     frame_has_payload = True
                 sub_pos = sub_padded_end
                 sub_chunks += 1
@@ -679,19 +711,22 @@ def _record_img_attr(attrs: dict[str, str], key: str, value: str) -> bool:
     return True
 
 
-def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool]:
+def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool]:
     """Context- and quote-aware linear XML scanner for malformed ``<img ...>`` tags.
 
-    Tracks comments, CDATA sections, processing instructions, closing tags, and
-    surrounding tag attributes so fake ``<img ...>`` substrings inside comments,
-    CDATA, or quoted parent attributes are never mistaken for real markup. Fails
-    closed (``({}, True)``) on ambiguous syntax, truncated quotes/contexts,
-    conflicting identifying attributes, or exhausted scan limits.
+    Returns ``(attrs, conflict_or_invalid, had_truncated_img)``. Tracks comments,
+    CDATA sections, processing instructions, closing tags, and surrounding tag
+    attributes so fake ``<img ...>`` substrings inside comments, CDATA, or quoted
+    parent attributes are never mistaken for real markup. Tracks attributes per
+    ``<img>`` tag, enforces the 16,384-char tag limit after every advancing step,
+    and fails closed (``({}, True, False)``) on ambiguous syntax, truncated tags
+    lacking a valid 32-hex MD5, conflicting identifying attributes, or scan limits.
     """
     attrs: dict[str, str] = {}
     i = 0
     n = len(body)
     tags_seen = 0
+    had_truncated_img = False
 
     while i < n:
         lt = body.find("<", i)
@@ -701,121 +736,146 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool]:
         if body.startswith("<!--", i):
             end_c = body.find("-->", i + 4)
             if end_c < 0:
-                return {}, True
+                return {}, True, False
             i = end_c + 3
             continue
         if body.startswith("<![CDATA[", i):
             end_cd = body.find("]]>", i + 9)
             if end_cd < 0:
-                return {}, True
+                return {}, True, False
             i = end_cd + 3
             continue
         if body.startswith("<?", i):
             end_pi = body.find("?>", i + 2)
             if end_pi < 0:
-                return {}, True
+                return {}, True, False
             i = end_pi + 2
             continue
         if body.startswith("</", i):
             close_m = _XML_ATTR_NAME_RE.match(body, i + 2)
             if not close_m:
-                return {}, True
+                return {}, True, False
             j = close_m.end()
             while j < n and body[j].isspace():
                 j += 1
             if j >= n or body[j] != ">":
-                return {}, True
+                return {}, True, False
             i = j + 1
             continue
         if body.startswith("<!", i):
-            return {}, True
+            return {}, True, False
 
         name_m = _XML_ATTR_NAME_RE.match(body, i + 1)
         if not name_m:
-            return {}, True
+            return {}, True, False
         tag_name = name_m.group(0).lower()
         i = name_m.end()
         if i < n and not (body[i].isspace() or body[i] in (">", "/")):
-            return {}, True
+            return {}, True, False
 
         is_img = tag_name == "img"
         if is_img:
             tags_seen += 1
             if tags_seen > 16:
-                return {}, True
+                return {}, True, False
 
         tag_start = i
         tag_closed = False
+        tag_attrs: dict[str, str] = {}
         while i < n:
-            if i - tag_start > 16384:
-                return {}, True
             while i < n and body[i].isspace():
                 i += 1
+                if i - tag_start > 16384:
+                    return {}, True, False
+            if i - tag_start > 16384:
+                return {}, True, False
             if i >= n:
                 break
             if body[i] == ">":
                 i += 1
+                if i - tag_start > 16384:
+                    return {}, True, False
                 tag_closed = True
                 break
             if body[i] == "/":
                 if i + 1 < n and body[i + 1] == ">":
                     i += 2
+                    if i - tag_start > 16384:
+                        return {}, True, False
                     tag_closed = True
                     break
-                return {}, True
+                return {}, True, False
             attr_m = _XML_ATTR_NAME_RE.match(body, i)
             if not attr_m:
-                return {}, True
+                return {}, True, False
             attr_name = attr_m.group(0).lower()
             i = attr_m.end()
+            if i - tag_start > 16384:
+                return {}, True, False
             while i < n and body[i].isspace():
                 i += 1
-            if i >= n:
-                return {}, True
-            if body[i] != "=":
-                return {}, True
+                if i - tag_start > 16384:
+                    return {}, True, False
+            if i >= n or body[i] != "=":
+                return {}, True, False
             i += 1
+            if i - tag_start > 16384:
+                return {}, True, False
             while i < n and body[i].isspace():
                 i += 1
-            if i >= n:
-                return {}, True
-            if body[i] not in ('"', "'"):
-                return {}, True
+                if i - tag_start > 16384:
+                    return {}, True, False
+            if i >= n or body[i] not in ('"', "'"):
+                return {}, True, False
             quote = body[i]
             i += 1
             end_q = body.find(quote, i)
-            if end_q < 0:
-                return {}, True
-            if end_q - tag_start > 16384:
-                return {}, True
+            if end_q < 0 or (end_q + 1) - tag_start > 16384:
+                return {}, True, False
             val = body[i:end_q]
             i = end_q + 1
             if is_img:
-                if not _record_img_attr(attrs, attr_name, val):
-                    return {}, True
-        if not tag_closed and (not is_img or "md5" not in attrs):
-            return {}, True
-    return attrs, False
+                if not _record_img_attr(tag_attrs, attr_name, val):
+                    return {}, True, False
+        if not tag_closed:
+            if not is_img:
+                return {}, True, False
+            tag_md5 = (tag_attrs.get("md5") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{32}", tag_md5):
+                return {}, True, False
+            had_truncated_img = True
+        if is_img:
+            for k, v in tag_attrs.items():
+                if not _record_img_attr(attrs, k, v):
+                    return {}, True, False
+    return attrs, False, had_truncated_img
 
 
-def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool]:
-    """Extract allowlisted image metadata and report intra-tag attribute conflicts/ambiguity."""
-    if not raw_text or len(raw_text) > MAX_IMAGE_XML_CHARS or "<img" not in raw_text.lower():
-        return None, False
+def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool, bool]:
+    """Extract allowlisted image metadata and report ``(meta, conflict_or_rejected, incomplete)``."""
+    if not raw_text:
+        return None, False, False
+    if len(raw_text) > MAX_IMAGE_XML_CHARS:
+        return None, True, True
+    if "<img" not in raw_text.lower():
+        return None, False, False
     body = queries.redact(raw_text)
+    if len(body) > MAX_IMAGE_XML_CHARS:
+        return None, True, True
     if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
         if head.strip() and "<" in tail:
             body = tail
     start = body.find("<")
-    if start < 0 or len(body) > MAX_IMAGE_XML_CHARS:
-        return None, False
+    if start < 0:
+        return None, True, True
     upper = body.upper()
     if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
-        return None, False
+        return None, True, True
 
     attrs: dict[str, str] = {}
     conflict = False
+    incomplete = False
     try:
         doc = ET.fromstring(body[start:])
         imgs = [elem for elem in doc.iter() if elem.tag.lower() == "img"]
@@ -828,11 +888,11 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
                 if conflict:
                     break
     except ET.ParseError:
-        attrs, conflict = _parse_img_tag_attrs_fallback(body[start:])
+        attrs, conflict, incomplete = _parse_img_tag_attrs_fallback(body[start:])
     if conflict:
-        return None, True
+        return None, True, True
     if not attrs:
-        return None, False
+        return None, False, incomplete
 
     meta: dict[str, object] = {}
     md5_val = (attrs.get("md5") or "").strip().lower()
@@ -844,12 +904,12 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
             parsed = int(raw_num)
             if parsed > 0:
                 meta[dst] = parsed
-    return (meta or None), False
+    return (meta or None), False, incomplete
 
 
 def extract_image_meta(raw_text: str) -> dict[str, object] | None:
     """Extract allowlisted non-sensitive image metadata from message XML."""
-    meta, _ = _extract_image_meta_with_status(raw_text)
+    meta, _, _ = _extract_image_meta_with_status(raw_text)
     return meta
 
 
@@ -1952,19 +2012,21 @@ def _collect_conversation_images(
                 if len(heap) == limit and (row["create_time"] or 0) < heap[0][0]:
                     break
                 text, primary_status = queries.decode_content(row["message_content"])
-                primary_meta, primary_conflict = _extract_image_meta_with_status(text)
+                primary_meta, primary_conflict, primary_incomplete = _extract_image_meta_with_status(text)
                 fallback_text = ""
                 fallback_status = "empty"
                 fallback_meta: dict[str, object] | None = None
                 fallback_conflict = False
-                if row["compress_content"]:
+                fallback_incomplete = False
+                has_fallback_raw = row["compress_content"] is not None and row["compress_content"] not in ("", b"")
+                if has_fallback_raw:
                     fallback_text, fallback_status = queries.decode_content(row["compress_content"])
                     if fallback_text:
-                        fallback_meta, fallback_conflict = _extract_image_meta_with_status(fallback_text)
+                        fallback_meta, fallback_conflict, fallback_incomplete = _extract_image_meta_with_status(fallback_text)
 
-                primary_unresolved = "unresolved" in primary_status
-                fallback_unresolved = "unresolved" in fallback_status
-                if not text and row["compress_content"]:
+                primary_unresolved = primary_status not in ("empty", "utf8", "zstd")
+                fallback_unresolved = fallback_status not in ("empty", "utf8", "zstd")
+                if not text and has_fallback_raw:
                     if primary_unresolved:
                         parse_status = primary_status + ";compress_content:" + fallback_status
                     elif fallback_text or primary_status == "empty":
@@ -1998,7 +2060,10 @@ def _collect_conversation_images(
                 )
                 meta_unresolved = bool(
                     meta_conflict
-                    or ((primary_unresolved or fallback_unresolved) and not (image_meta and image_meta.get("md5")))
+                    or primary_unresolved
+                    or fallback_unresolved
+                    or primary_incomplete
+                    or fallback_incomplete
                     or (
                         not has_ident
                         and (
@@ -2066,11 +2131,20 @@ def _gather_dat_files(
     target_send_time: int | None = None,
 ) -> list[Path]:
     """Streaming, budget-bounded enumeration of usable ``.dat`` files via ``os.scandir``."""
-    if not _is_safe_local_dir(chat_attach_dir):
-        return []
-    resolved_root = chat_attach_dir.resolve()
     budget = budget_left if budget_left is not None else [MAX_ATTACH_SCAN_ENTRIES]
     truncated = truncated_flag if truncated_flag is not None else [False]
+    if not _is_safe_local_dir(chat_attach_dir):
+        try:
+            if chat_attach_dir.exists() or wc._is_reparse_path(chat_attach_dir):
+                truncated[0] = True
+        except OSError:
+            truncated[0] = True
+        return []
+    try:
+        resolved_root = chat_attach_dir.resolve()
+    except OSError:
+        truncated[0] = True
+        return []
     files: list[Path] = []
     ym_dirs: list[Path] = []
 
@@ -2096,9 +2170,10 @@ def _gather_dat_files(
                         if not wc._is_reparse_path(d) and d.is_dir():
                             ym_dirs.append(d)
                     except OSError:
+                        truncated[0] = True
                         continue
         except OSError:
-            return []
+            truncated[0] = True
         ym_dirs.sort(key=lambda p: _ym_sort_key(p.name, target_ym_index))
     else:
         ym_dirs = [chat_attach_dir / ym for ym in months]
@@ -2113,7 +2188,10 @@ def _gather_dat_files(
             img_dir = ym_dir / "Img"
             if wc._is_reparse_path(img_dir) or not img_dir.is_dir():
                 continue
+        except FileNotFoundError:
+            continue
         except OSError:
+            truncated[0] = True
             continue
         try:
             with os.scandir(img_dir) as it:
@@ -2128,6 +2206,7 @@ def _gather_dat_files(
                     if _is_usable_dat_file(item, resolved_root):
                         files.append(item)
         except OSError:
+            truncated[0] = True
             continue
     return files
 
@@ -2260,6 +2339,7 @@ def _locate_and_decrypt_message(
             if _dat_variant_kind(candidate.name) == "mid":
                 possible_distinct_hevc = (
                     ev[1] == "wxgf"
+                    and mid_len is not None
                     and hevc_mid_len is not None
                     and hevc_mid_len != mid_len
                     and ev[2] == hevc_mid_len
@@ -2451,10 +2531,10 @@ def _locate_and_decrypt_message(
     if matched_file is None:
         if budget_exhausted or scan_truncated[0]:
             raise RuntimeError(
-                f"消息 #{local_id} 的本地图片候选数量或解密次数达到预算上限，无法安全定位目标图片；"
+                f"消息 #{local_id} 的本地图片候选扫描不完整或解密次数达到预算上限，无法安全定位目标图片；"
                 "请缩小范围或使用 --dat 直接指定文件。"
             )
-        if meta_unresolved and not target_md5:
+        if meta_unresolved:
             raise RuntimeError(
                 f"消息 #{local_id} 的图片元数据未完整解析，拒绝仅凭尺寸或时间戳猜测匹配；请使用 --dat 直接指定文件。"
             )
@@ -2569,9 +2649,9 @@ def _locate_and_decrypt_message(
         sib_kind = _dat_variant_kind(sib.name)
         sib_exp = _expected_sizes(sib.name, sib_fmt)
         if match_method == "exact_md5":
-            # Different-digest sibling over an exact_md5 match requires explicit,
-            # distinct variant metadata compared against both actual matched_size and mid_len.
-            if not _has_distinct_variant_evidence(sib.name, sib_kind, sib_fmt, sib_size):
+            # Different-digest sibling over an exact_md5 match requires complete metadata
+            # and explicit, distinct variant evidence compared against both matched_size and mid_len.
+            if meta_unresolved or not _has_distinct_variant_evidence(sib.name, sib_kind, sib_fmt, sib_size):
                 continue
             eligible_siblings.append(sib)
             continue
