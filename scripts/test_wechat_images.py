@@ -392,6 +392,9 @@ class WeChatImageTests(unittest.TestCase):
             '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"/></msg>trailing',
             'junk<msg><img length="800"/></msg>',
             'junk<msg>a & b<img length="800"/></msg>',
+            'junk<msg><im',
+            'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>',
+            'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" url="http:\n<msg><img length="800"/></msg>',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><quote><img length="1600"/></quote>',
             '<![CDATA[junk]]><msg><img length="800"/></msg>',
             '<!-- ok -->junk<msg><img length="800"/></msg>',
@@ -400,6 +403,8 @@ class WeChatImageTests(unittest.TestCase):
             '<quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote>',
         ):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True), f"must reject {bad_xml!r}")
+        for benign_non_xml in ("[image]", "[图片]", "wxid_sender:\n[image]"):
+            self.assertEqual(img._extract_image_meta_with_status(benign_non_xml), (None, False, False))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
         self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
         # Duplicate identifying attributes on single <img> vs ambiguous multi-<img> elements (e.g. quoted <img>)
@@ -923,6 +928,35 @@ class WeChatImageTests(unittest.TestCase):
                 with redirect_stdout(list_buf_empty_src):
                     rc_l = q.dispatch(Namespace(command="image", decrypted_dir=str(snap), conversation_id="alice", list_only=True, limit=1))
                 self.assertEqual(rc_l, 0)
+
+            # 5c2. Manifest source pointing to a regular file or non-directory ancestor fails closed
+            dummy_file = root / "not_a_dir.txt"
+            dummy_file.write_text("file", encoding="utf-8")
+            file_db_parent = root / "acc_with_file_leaf"
+            file_db_parent.mkdir()
+            (file_db_parent / "db_storage").write_text("file", encoding="utf-8")
+            for file_src in (
+                dummy_file,
+                dummy_file / "db_storage",
+                dummy_file / "sub" / "db_storage",
+                dummy_file / ".." / account_a.name / "db_storage",
+                file_db_parent / "db_storage",
+            ):
+                (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, file_src), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "非目录"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            local_id=1,
+                            list_only=False,
+                            dat=None,
+                            account_dir=str(account_b),
+                            out_dir=str(root / "file_src_out"),
+                            kvcomm_dir=str(kvcomm),
+                        )
+                    )
 
             # 5d. Disappearing snapshot db junction between collection and staging fails closed
             snap_j = root / "snap_junc_db"
@@ -1662,12 +1696,48 @@ class WeChatImageTests(unittest.TestCase):
                         zstd.compress(f'<msg><quote><img md5="{mid_md5}"/></quote></msg>'.encode("utf-8")),
                     ),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(26,2600,1,?,19,3,?,NULL)",
+                    (send_time + 115, "junk<msg><im"),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(27,2700,1,?,20,3,?,?)",
+                    (send_time + 116, "junk<msg><im", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
+                )
+                # Duplicate exact message_id (same shard, table, and local_id)
+                c.execute(
+                    f"INSERT INTO {table} VALUES(28,2801,1,?,21,3,?,NULL)",
+                    (send_time + 117, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(28,2802,1,?,22,3,?,NULL)",
+                    (send_time + 118, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                )
             _, _, _, _, merged_recs = img._collect_conversation_images(snap, "alice", local_id=9, limit=5)
             self.assertEqual(merged_recs[0]["image_meta"]["md5"], mid_md5)
             self.assertFalse(merged_recs[0]["meta_unresolved"])
             _, _, _, _, quoted_cross_recs = img._collect_conversation_images(snap, "alice", local_id=25, limit=5)
             self.assertIsNone(quoted_cross_recs[0]["image_meta"])
             self.assertTrue(quoted_cross_recs[0]["meta_unresolved"])
+            for junk_lid in (26, 27):
+                _, _, _, _, junk_recs = img._collect_conversation_images(snap, "alice", local_id=junk_lid, limit=5)
+                self.assertIsNone(junk_recs[0]["image_meta"])
+                self.assertTrue(junk_recs[0]["meta_unresolved"])
+                with self.assertRaisesRegex(RuntimeError, "未完整解析"):
+                    img._locate_and_decrypt_message(junk_recs[0], chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+            with self.assertRaisesRegex(ValueError, "多条相同的 message_id"):
+                q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        message_id=f"message_0.db:{table}:28",
+                        list_only=False,
+                        dat=None,
+                        out_dir=str(root / "dup_mid_out"),
+                        kvcomm_dir=str(kvcomm),
+                    )
+                )
             _, _, _, _, unres_recs = img._collect_conversation_images(snap, "alice", local_id=10, limit=5)
             self.assertIsNone(unres_recs[0]["image_meta"])
             self.assertTrue(unres_recs[0]["meta_unresolved"])

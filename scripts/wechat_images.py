@@ -1060,15 +1060,14 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
     if not body.startswith("<"):
-        prefix_m = re.match(r"^[^\r\n<]+:\r?\n", body)
+        prefix_m = re.match(r"^[^\s<>\"'=:]+:\r?\n", body)
         if prefix_m:
             tail_clean = body[prefix_m.end() :].lstrip("\ufeff \t\r\n")
             if tail_clean.startswith("<"):
                 body = tail_clean
-    has_img_hint = "<img" in body.lower()
     looks_like_xml = body.startswith("<")
     if not looks_like_xml:
-        if has_img_hint:
+        if "<" in body or "/>" in body:
             return None, True, True
         return None, False, False
 
@@ -1355,14 +1354,53 @@ def _resolve_verified_local_root(path: Path, error_message: str) -> Path:
     return resolved
 
 
+def _assert_no_non_dir_component(path: Path, error_message: str) -> None:
+    """Verify no existing component along ``path`` (walking ``..`` lexically) is a non-directory or reparse point."""
+    abs_path = wc._canonical_local_path(path).absolute()
+    parts = abs_path.parts
+    if not parts:
+        raise ValueError(error_message)
+
+    def _check_dir_or_missing(comp: Path) -> bool:
+        try:
+            st = os.lstat(comp)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ValueError(error_message) from exc
+        attrs = getattr(st, "st_file_attributes", 0)
+        if stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(error_message)
+        return True
+
+    stack: list[str] = [parts[0]]
+    missing_depth: int | None = None if _check_dir_or_missing(Path(parts[0])) else 1
+    for part in parts[1:]:
+        if part == ".":
+            continue
+        if part == "..":
+            if len(stack) > 1:
+                stack.pop()
+                if missing_depth is not None and len(stack) < missing_depth:
+                    missing_depth = None
+            continue
+        stack.append(part)
+        if missing_depth is not None:
+            continue
+        comp = Path(stack[0]).joinpath(*stack[1:])
+        if not _check_dir_or_missing(comp):
+            missing_depth = len(stack)
+
+
 def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
     """Derive local account/source root(s) from manifest ``source`` for output isolation.
 
     Requires a readable regular ``snapshot_manifest.json`` with a nonempty,
-    verifiable local ``source`` before plaintext export. Protects lexical account
-    roots as well as resolved local targets of junctioned account roots and
-    junctioned ``db_storage`` leaves, while preserving support for a genuinely
-    deleted ``db_storage`` directory.
+    verifiable local ``source`` before plaintext export. Rejects regular files
+    and non-directory ancestors, protects lexical account roots as well as
+    resolved local targets of junctioned account roots and junctioned
+    ``db_storage`` leaves, and preserves support for a genuinely deleted
+    ``db_storage`` directory.
     """
     manifest_path = decrypted_dir / "snapshot_manifest.json"
     manifest_state, manifest_st = _lstat_path_state(manifest_path)
@@ -1394,6 +1432,11 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
             "快照清单中的原账号目录重定向目标不可访问或不受支持，已拒绝输出明文",
         )
         roots.append(resolved_account)
+    else:
+        _assert_no_non_dir_component(
+            account_root,
+            "快照清单中的原账号路径指向非目录对象或不可验证，已拒绝输出明文",
+        )
 
     if wc._has_reparse_component(canon):
         canon_norm = Path(os.path.normpath(str(canon.absolute())))
@@ -1414,6 +1457,11 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
                 and resolved_source.parent != Path(resolved_source.anchor)
             ):
                 roots.append(resolved_source.parent)
+    else:
+        _assert_no_non_dir_component(
+            canon,
+            "快照清单中的源数据库路径指向非目录对象或不可验证，已拒绝输出明文",
+        )
 
     deduped: list[Path] = []
     seen_norm: set[str] = set()
@@ -3522,7 +3570,7 @@ def dispatch(args) -> int:
     else:
         limit = req_limit
 
-    fetch_limit = max(limit, 2) if (local_id is not None and message_id is None and not list_only) else limit
+    fetch_limit = max(limit, 2) if ((local_id is not None or message_id is not None) and not list_only) else limit
 
     snap_db_dir = directory / "db"
     initial_snap_db_resolved: Path | None = None
@@ -3570,10 +3618,14 @@ def dispatch(args) -> int:
         )
         return 0
 
+    if message_id is not None and len(records) > 1:
+        raise ValueError(
+            f"快照中存在多条相同的 message_id={message_id} 记录，无法安全消歧，拒绝导出；请检查快照或改用 --dat 直接指定文件"
+        )
     if local_id is not None and message_id is None and len(records) > 1:
         ids = ", ".join(str(r["message_id"]) for r in records[:5])
         raise ValueError(
-            f"local_id={local_id} 在多个消息分片中存在歧义，请改用 --message-id 精确指定：{ids}"
+            f"local_id={local_id} 在快照中存在多条匹配记录，请改用 --message-id 精确指定（同分片重复时请改用 --dat）：{ids}"
         )
 
     if not out_dir_arg:
