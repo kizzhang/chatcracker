@@ -1379,18 +1379,38 @@ class WeChatImageTests(unittest.TestCase):
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
-            # 5e3c. Intact near_h.dat + corrupt/truncated near.dat sibling blocks Tier 3 downgrade
-            #       to unrelated far_h.dat, while proven wrong-MD5 near.dat still allows far_h.dat!
+            # 5e3c. When message includes an MD5 digest, standalone different-digest HD/WXGF/thumb
+            #       files without an MD5-verified same-stem mid file MUST fail closed (never match
+            #       by size alone). For size-only metadata (no MD5), intact near_h.dat + corrupt/truncated
+            #       near.dat sibling blocks downgrade to far_h.dat while proven wrong-size near.dat allows it.
             near_hd_png = synthetic_png(2600, seed=93)
             far_hd_png = synthetic_png(2600, seed=94)
+            wxgf_sample = synthetic_wxgf()
             p_nh = img_dir / "nhstem_h.dat"
             p_nm = img_dir / "nhstem.dat"
             p_fh = img_dir / "fhstem_h.dat"
+            p_wxgf_only = img_dir / "wxgfonly.dat"
             p_nh.write_bytes(build_v2_or_v1_dat(self.aes, near_hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             p_fh.write_bytes(build_v2_or_v1_dat(self.aes, far_hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_wxgf_only.write_bytes(build_v2_or_v1_dat(self.aes, wxgf_sample, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             os.utime(p_nh, (send_time, send_time))
             os.utime(p_fh, (send_time + 60, send_time + 60))
-            hd_tier3_meta = {"md5": "f" * 32, "length": 1600, "hd_length": 2600}
+            os.utime(p_wxgf_only, (send_time, send_time))
+            for md5_distinct_meta in (
+                {"md5": "f" * 32, "length": 1600, "hd_length": 2600},
+                {"md5": "f" * 32, "length": 1600, "hevc_mid_size": len(wxgf_sample)},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "未找到"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": md5_distinct_meta},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        kvcomm_dir=kvcomm,
+                    )
+            p_wxgf_only.unlink()
+            hd_tier3_meta = {"length": 1600, "hd_length": 2600}
             for bad_mid_bytes in (b"\x07\x08V2\x08\x07" + (b"\x00" * 45), b"\x07\x08V2\x08\x07\x00\x00\x00\x00\x00\x00"):
                 p_nm.write_bytes(bad_mid_bytes)
                 os.utime(p_nm, (send_time + 120, send_time + 120))
@@ -1403,8 +1423,8 @@ class WeChatImageTests(unittest.TestCase):
                         [None],
                         kvcomm_dir=kvcomm,
                     )
-            # Proven wrong-MD5 intact near.dat (different message) still allows far_h.dat!
-            p_nm.write_bytes(build_v2_or_v1_dat(self.aes, synthetic_jpeg(1600, seed=95), magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            # Proven wrong-size intact near.dat (different message) still allows far_h.dat!
+            p_nm.write_bytes(build_v2_or_v1_dat(self.aes, synthetic_jpeg(1700, seed=95), magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             os.utime(p_nm, (send_time + 120, send_time + 120))
             res_proven_contra = img._locate_and_decrypt_message(
                 {**msg_tier2, "image_meta": hd_tier3_meta},

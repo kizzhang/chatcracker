@@ -3031,15 +3031,13 @@ def _locate_and_decrypt_message(
             scan_truncated[0] = True
             return True, None
         if mid_st.st_size < 16:
-            return bool(target_md5), None
+            return bool(target_md5 or mid_len is not None or hevc_mid_len is not None), None
         if target_md5 or mid_len is not None or hevc_mid_len is not None:
             ev, hit_budget = _inspect_candidate(mid_sibling)
             if hit_budget or scan_truncated[0]:
                 return True, None
             if ev is None:
-                if target_md5:
-                    return True, None
-                return False, None
+                return True, None
             if target_md5 and ev[0] == target_md5:
                 return False, mid_sibling
             if stem_id in contradicted_stems:
@@ -3088,7 +3086,7 @@ def _locate_and_decrypt_message(
         return None
 
     def _find_exact_size_fallback(month_pool: list[Path], other_pool: list[Path]) -> tuple[Path | None, str]:
-        if not _has_any_size_meta() or meta_unresolved or budget_exhausted or scan_truncated[0]:
+        if target_md5 or not _has_any_size_meta() or meta_unresolved or budget_exhausted or scan_truncated[0]:
             return None, ""
         # Evaluate eligible size candidates across both month and cross-month pools
         # together (including temporally eligible cross-month thumbnails for ambiguity
@@ -3137,34 +3135,6 @@ def _locate_and_decrypt_message(
                 if _stem_key(candidate) not in contradicted_stems:
                     failed_shortlist.append((diff, _stem_key(candidate)))
                 continue
-
-            if target_md5:
-                if orig_md5 == target_md5:
-                    return candidate, "exact_md5"
-                distinct_hd = (
-                    kind == "hd"
-                    and mid_len is not None
-                    and hd_len is not None
-                    and hd_len != mid_len
-                    and orig_size == hd_len
-                )
-                distinct_hevc = (
-                    kind == "mid"
-                    and orig_fmt == "wxgf"
-                    and mid_len is not None
-                    and hevc_mid_len is not None
-                    and hevc_mid_len != mid_len
-                    and orig_size == hevc_mid_len
-                )
-                distinct_thumb = (
-                    kind == "thumb"
-                    and mid_len is not None
-                    and thumb_len is not None
-                    and thumb_len != mid_len
-                    and orig_size == thumb_len
-                )
-                if not (distinct_hd or distinct_hevc or distinct_thumb):
-                    continue
 
             eligible.append((diff, _stem_key(candidate), is_month, candidate))
             if best_diff is None:
@@ -3217,9 +3187,12 @@ def _locate_and_decrypt_message(
         if matched_file is not None:
             match_method = "exact_md5"
 
-    # Tier 3: verified decrypted exact_size fallback across full eligible scope
+    # Tier 3: verified decrypted exact_size fallback ONLY when message lacks an MD5 digest
+    # (when target_md5 is present, different-digest variants require an MD5-verified
+    # same-stem mid file via Tiers 1-2 + sibling promotion rather than size-only guessing).
     if (
         matched_file is None
+        and not target_md5
         and has_valid_send_time
         and _has_any_size_meta()
         and not meta_unresolved
