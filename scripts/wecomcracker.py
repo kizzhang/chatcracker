@@ -853,32 +853,52 @@ def _is_reparse_path(path: Path) -> bool:
 
 
 def _has_reparse_component(path: Path) -> bool:
-    """Inspect every component along ``path`` without following links/junctions.
+    """Inspect every lexical and normalized component along ``path`` without following links/junctions.
 
-    Treats confirmed missing suffix components (ENOENT/ENOTDIR) as benign while
-    failing closed (raising ``ValueError``) on permission or I/O errors so an
-    unverifiable ancestor can never slip past output-path safety checks.
+    Walks ``path.absolute()`` using a directory stack so ``..`` pops back to the
+    parent (clearing any missing-directory marker once popped above it), catching
+    both pre-``..`` reparse points (e.g. ``junc\\..\\safe``) and post-``..`` targets
+    (e.g. ``missing\\..\\junc\\out`` or ``..\\junc\\out``). Fails closed
+    (``ValueError``) on permission or I/O errors for any reachable existing ancestor.
     """
     abs_path = _canonical_local_path(path).absolute()
     parts = abs_path.parts
     if not parts:
         return False
-    current = Path(parts[0])
-    components = [current]
-    for part in parts[1:]:
-        if part in (".", ".."):
-            continue
-        current = current / part
-        components.append(current)
-    for comp in components:
+
+    def _check_existing(comp: Path) -> bool | None:
         try:
             st = os.lstat(comp)
         except (FileNotFoundError, NotADirectoryError):
-            break
+            return None
         except OSError as exc:
-            raise ValueError(f"无法验证输出路径祖先目录的权限或重解析点状态：{comp}") from exc
-        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
+            raise ValueError(f"无法验证路径祖先目录的权限或重解析点状态：{comp}") from exc
+        return bool(stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400))
+
+    stack: list[str] = [parts[0]]
+    root_res = _check_existing(Path(parts[0]))
+    if root_res is True:
+        return True
+    missing_depth: int | None = 1 if root_res is None else None
+
+    for part in parts[1:]:
+        if part == ".":
+            continue
+        if part == "..":
+            if len(stack) > 1:
+                stack.pop()
+                if missing_depth is not None and len(stack) < missing_depth:
+                    missing_depth = None
+            continue
+        stack.append(part)
+        if missing_depth is not None:
+            continue
+        comp = Path(stack[0]).joinpath(*stack[1:])
+        res = _check_existing(comp)
+        if res is True:
             return True
+        if res is None:
+            missing_depth = len(stack)
     return False
 
 

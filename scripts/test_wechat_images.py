@@ -364,12 +364,22 @@ class WeChatImageTests(unittest.TestCase):
         self.assertEqual(img._extract_image_meta_with_status(conflict_norm), (None, True, True))
         self.assertEqual(img._extract_image_meta_with_status(conflict_broken), (None, True, True))
 
-        comment_fake = '<msg><!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"/>'
+        comment_fake = '<msg>a & b<!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"/></msg>'
         self.assertEqual(img._extract_image_meta_with_status(comment_fake), ({"length": 1600}, False, False))
         comment_unclosed_img = '<msg><!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"'
         self.assertEqual(img._extract_image_meta_with_status(comment_unclosed_img), (None, True, True))
-        parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'><img length="1600"/>'
+        parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'>a & b<img length="1600"/></parent>'
         self.assertEqual(img._extract_image_meta_with_status(parent_attr_fake), ({"length": 1600}, False, False))
+        # Truncated XML with BOM / unclosed parent / no <img> fails closed; BOM + CDATA :\n cannot inject fake <img>
+        for bad_xml in ("\ufeff<msg><im", "<msg>", "<msg><x/>"):
+            self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
+        bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
+        self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
+        # Duplicate identifying attributes: earlier empty "" never masks later whitespace-only "   "
+        dup_multi = '<msg><img md5="" length="1600"/><img md5="   "/></msg>'
+        dup_single = '<msg><img md5="" MD5="   " length="1600"/></msg>'
+        self.assertEqual(img._extract_image_meta_with_status(dup_multi), ({"length": 1600}, False, True))
+        self.assertEqual(img._extract_image_meta_with_status(dup_single), ({"length": 1600}, False, True))
         oversize_tag = '<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filler="' + ("x" * 16400) + '" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"'
         self.assertEqual(img._extract_image_meta_with_status(oversize_tag), (None, True, True))
         too_many_imgs = "<msg>" + ('<img length="100"/>' * 16) + '<img length="200"/>'
@@ -569,6 +579,20 @@ class WeChatImageTests(unittest.TestCase):
                 os.chdir(root)
                 with patch.dict(os.environ, {"PATH": str(trusted_bin)}):
                     self.assertEqual(img.resolve_ffmpeg(), str(real_exe))
+
+                # PermissionError on an earlier PATH entry skips it cleanly instead of crashing doctor/resolve_ffmpeg
+                denied_bin = root / "denied_path_bin"
+                denied_bin.mkdir()
+                orig_lstat_ff = os.lstat
+
+                def deny_first_path(p, *a, **kw):
+                    if Path(p) == denied_bin:
+                        raise PermissionError(13, "Access is denied", str(p))
+                    return orig_lstat_ff(p, *a, **kw)
+
+                with patch.dict(os.environ, {"PATH": os.pathsep.join([str(denied_bin), str(trusted_bin)])}), \
+                     patch.object(os, "lstat", side_effect=deny_first_path):
+                    self.assertEqual(img.resolve_ffmpeg(), str(real_exe))
             finally:
                 os.chdir(orig_cwd)
 
@@ -672,6 +696,35 @@ class WeChatImageTests(unittest.TestCase):
             with patch.object(os, "lstat", side_effect=deny_out_ancestor):
                 with self.assertRaises(ValueError):
                     wc.assert_safe_output(account_a, root / "perm_denied_out")
+
+            # Junction traversal via .. (safe\..\junc\out, missing\..\junc\out, junc\..\safe\out, ..\junc\out) rejected
+            safe_sub = root / "safe_sub"
+            safe_sub.mkdir()
+            junc_target = root / "junc_target"
+            junc_target.mkdir()
+            junc_dir = root / "junc_out"
+            mk_j = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_dir), str(junc_target)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(mk_j.returncode, 0)
+            for sneaky in (
+                junc_dir / "out",
+                safe_sub / ".." / "junc_out" / "out",
+                root / "missing_dir_xyz" / ".." / "junc_out" / "out",
+                junc_dir / ".." / "safe_sub" / "out",
+            ):
+                self.assertTrue(wc._has_reparse_component(sneaky), f"must detect junction in {sneaky}")
+                with self.assertRaises(ValueError):
+                    wc.assert_safe_output(account_a, sneaky)
+            orig_cwd_j = os.getcwd()
+            try:
+                os.chdir(safe_sub)
+                with self.assertRaises(ValueError):
+                    wc.assert_safe_output(account_a, Path("..\\junc_out\\rel_out"))
+            finally:
+                os.chdir(orig_cwd_j)
             self.assertFalse(os.path.isreserved(img._safe_dat_filename(Path("_CON.dat"), "jpg")))
 
             # 2. Relative local CLI paths for --dat, --account-dir, --kvcomm-dir, --out-dir succeed!
@@ -1113,6 +1166,60 @@ class WeChatImageTests(unittest.TestCase):
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
+            # Late sibling PermissionError (reading sample_t.dat):
+            # - exact_md5 retains verified sample.dat and refuses different-digest HD promotion
+            # - exact_size and timestamp_proximity fail closed!
+            p_ls_mid = img_dir / "latesib.dat"
+            p_ls_hd = img_dir / "latesib_h.dat"
+            p_ls_t = img_dir / "latesib_t.dat"
+            p_ls_mid.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_ls_hd.write_bytes(build_v2_or_v1_dat(self.aes, hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_ls_t.write_bytes(build_v2_or_v1_dat(self.aes, wrong_thumb_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            for p_ls in (p_ls_mid, p_ls_hd, p_ls_t):
+                os.utime(p_ls, (send_time, send_time))
+            orig_open_ls = Path.open
+
+            def deny_ls_thumb_open(self_path, *a, **kw):
+                if self_path == p_ls_t:
+                    raise PermissionError(13, "Access is denied", str(self_path))
+                return orig_open_ls(self_path, *a, **kw)
+
+            with patch.object(Path, "open", deny_ls_thumb_open):
+                res_ls_md5 = img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": {"md5": mid_md5, "length": len(mid_jpg), "hd_length": len(hd_png)}},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    prefer="best",
+                    kvcomm_dir=kvcomm,
+                )
+                self.assertEqual(res_ls_md5["match_method"], "exact_md5")
+                self.assertEqual(res_ls_md5["variant"], "mid")
+                self.assertEqual(res_ls_md5["bytes"], mid_jpg)
+                with self.assertRaisesRegex(RuntimeError, "访问失败|预算"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": {"length": len(mid_jpg), "hd_length": len(hd_png)}},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        prefer="best",
+                        kvcomm_dir=kvcomm,
+                    )
+                with self.assertRaisesRegex(RuntimeError, "访问失败|扫描不完整|预算"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": None},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        prefer="best",
+                        kvcomm_dir=kvcomm,
+                    )
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
             # 5f. Standalone HD size match from another year (347d earlier) must be rejected
             old_hd = old_dir / "oldyear_h.dat"
             old_hd.write_bytes(build_v2_or_v1_dat(self.aes, hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
@@ -1305,6 +1412,52 @@ class WeChatImageTests(unittest.TestCase):
                     img._locate_and_decrypt_message(recs[0], chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
             p_decoy_t.unlink()
             p_decoy_m.unlink()
+
+            # 8. Oversized SQLite blobs enforced inside SQLite (zero Python materialization)
+            #    AND mixed SQLite ordering types ('bad' create_time) never crash heap selection
+            import tracemalloc
+            big_blob = b"Z" * (4 * 1024 * 1024)
+            with writable(db / "message/message_0.db") as c:
+                c.execute(
+                    f"INSERT INTO {table} VALUES(19,1900,1,?,12,3,?,?)",
+                    (send_time + 200, big_blob, big_blob),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(20,2000,1,'bad',13,3,?,NULL)",
+                    (f'<msg><img length="{len(mid_jpg)}"/></msg>',),
+                )
+            tracemalloc.start()
+            try:
+                _, _, _, _, big_recs = img._collect_conversation_images(snap, "alice", local_id=19, limit=1)
+                _, peak_sql_blob = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak_sql_blob, 2 * 1024 * 1024)
+            self.assertTrue(big_recs[0]["meta_unresolved"])
+            self.assertIn("oversized_unresolved", big_recs[0]["parse_status"])
+
+            # Mixed int/'bad' create_time across conversation does not raise TypeError;
+            # invalid-timestamp row refuses weak exact_size fallback
+            _, _, _, _, top_recs = img._collect_conversation_images(snap, "alice", limit=1)
+            self.assertEqual(top_recs[0]["local_id"], 19)
+            _, _, _, _, bad_ts_recs = img._collect_conversation_images(snap, "alice", local_id=20, limit=1)
+            self.assertIsNone(bad_ts_recs[0]["send_time"])
+            with self.assertRaisesRegex(RuntimeError, "缺少有效时间戳"):
+                img._locate_and_decrypt_message(bad_ts_recs[0], chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+
+            # 9. --list survives inaccessible manifest source ancestor
+            orig_lstat_list = os.lstat
+
+            def deny_source_root(p, *a, **kw):
+                if Path(p) == account_dir:
+                    raise PermissionError(13, "Access is denied", str(p))
+                return orig_lstat_list(p, *a, **kw)
+
+            out_list_buf = io.StringIO()
+            with patch.object(os, "lstat", side_effect=deny_source_root), redirect_stdout(out_list_buf):
+                rc_list = q.dispatch(Namespace(command="image", decrypted_dir=str(snap), conversation_id="alice", list_only=True, limit=1))
+            self.assertEqual(rc_list, 0)
+            self.assertEqual(json.loads(out_list_buf.getvalue())["count"], 1)
 
     def test_wecom_image_command_reports_unsupported(self) -> None:
         with self.assertRaises(NotImplementedError):

@@ -705,9 +705,28 @@ def validate_image_container(data: bytes, fmt: str) -> bool:
     return False
 
 
-def _record_img_attr(attrs: dict[str, str], key: str, value: str) -> bool:
-    """Record a normalized XML attribute; return False if an identifying attribute conflicts."""
+def _is_malformed_ident_attr(lk: str, raw_value: str) -> bool:
+    """Return True if a supplied, nonempty identifying attribute is malformed (including whitespace-only)."""
+    if raw_value == "":
+        return False
+    if lk == "md5":
+        return not bool(re.fullmatch(r"[0-9a-f]{32}", raw_value.strip().lower()))
+    if lk in _XML_IDENT_KEYS:
+        s = raw_value.strip()
+        return not (s.isascii() and s.isdigit() and len(s) <= MAX_XML_INT_DIGITS)
+    return False
+
+
+def _record_img_attr(
+    attrs: dict[str, str],
+    key: str,
+    value: str,
+    malformed_flag: list[bool] | None = None,
+) -> bool:
+    """Record a normalized XML attribute; validate every occurrence before deduplication."""
     lk = key.lower()
+    if malformed_flag is not None and lk in _XML_IDENT_KEYS and _is_malformed_ident_attr(lk, value):
+        malformed_flag[0] = True
     if lk in attrs:
         if lk in _XML_IDENT_KEYS:
             prev = attrs[lk].strip().lower() if lk == "md5" else attrs[lk].strip()
@@ -722,20 +741,21 @@ def _record_img_attr(attrs: dict[str, str], key: str, value: str) -> bool:
 def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool]:
     """Context- and quote-aware linear XML scanner for malformed ``<img ...>`` tags.
 
-    Returns ``(attrs, conflict_or_invalid, had_truncated_img)``. Tracks comments,
-    CDATA sections, processing instructions, closing tags, and surrounding tag
-    attributes so fake ``<img ...>`` substrings inside comments, CDATA, or quoted
-    parent attributes are never mistaken for real markup. Tracks attributes per
-    ``<img>`` tag, enforces the 16,384-char tag limit after every advancing step,
-    and fails closed (``({}, True, False)``) on ambiguous syntax, truncated tags
+    Returns ``(attrs, conflict_or_invalid, incomplete)``. Tracks comments,
+    CDATA sections, processing instructions, closing tags, parent-element nesting,
+    and surrounding tag attributes so fake ``<img ...>`` substrings inside comments,
+    CDATA, or quoted parent attributes are never mistaken for real markup. Fails
+    closed on malformed/truncated XML yielding zero ``<img>`` tags, truncated tags
     lacking a valid 32-hex MD5, conflicting identifying attributes, or scan limits.
     """
     attrs: dict[str, str] = {}
+    malformed_ident = [False]
     i = 0
     n = len(body)
     tags_seen = 0
     elements_seen = 0
     attrs_seen = 0
+    open_depth = 0
     had_truncated_img = False
 
     while i < n:
@@ -770,6 +790,9 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
                 j += 1
             if j >= n or body[j] != ">":
                 return {}, True, False
+            if open_depth <= 0:
+                return {}, True, False
+            open_depth -= 1
             i = j + 1
             continue
         if body.startswith("<!", i):
@@ -795,6 +818,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
 
         tag_start = i
         tag_closed = False
+        self_closing = False
         tag_attrs: dict[str, str] = {}
         while i < n:
             while i < n and body[i].isspace():
@@ -817,6 +841,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
                     if i - tag_start > 16384:
                         return {}, True, False
                     tag_closed = True
+                    self_closing = True
                     break
                 return {}, True, False
             attr_m = _XML_ATTR_NAME_RE.match(body, i)
@@ -852,7 +877,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             val = body[i:end_q]
             i = end_q + 1
             if is_img:
-                if not _record_img_attr(tag_attrs, attr_name, val):
+                if not _record_img_attr(tag_attrs, attr_name, val, malformed_ident):
                     return {}, True, False
         if not tag_closed:
             if not is_img:
@@ -861,25 +886,35 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             if not re.fullmatch(r"[0-9a-f]{32}", tag_md5):
                 return {}, True, False
             had_truncated_img = True
+        elif not self_closing:
+            open_depth += 1
         if is_img:
             for k, v in tag_attrs.items():
-                if not _record_img_attr(attrs, k, v):
+                if not _record_img_attr(attrs, k, v, malformed_ident):
                     return {}, True, False
-    return attrs, False, had_truncated_img
+
+    if tags_seen == 0:
+        # Malformed/truncated XML with no recoverable <img> markup must fail closed.
+        return {}, True, False
+    if open_depth > 0:
+        had_truncated_img = True
+    return attrs, False, (had_truncated_img or malformed_ident[0])
 
 
 class _XmlAbort(Exception):
     pass
 
 
-def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool]:
+def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool, bool]:
     """Bounded streaming XML attribute extractor using Expat without namespace expansion.
 
     Never constructs a DOM tree and disables namespace URI expansion so crafted
     ``xmlns`` declarations cannot cause memory amplification. Raises
     ``expat.ExpatError`` on malformed XML for the fallback lexical scanner.
+    Returns ``(attrs, rejected, malformed_ident)``.
     """
     attrs: dict[str, str] = {}
+    malformed_ident = [False]
     state = {"elements": 0, "attrs": 0, "imgs": 0, "rejected": False}
 
     def _reject(*_args: object) -> None:
@@ -896,7 +931,7 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool]:
             if state["imgs"] > 16:
                 _reject()
             for k, v in elem_attrs.items():
-                if not _record_img_attr(attrs, k, v):
+                if not _record_img_attr(attrs, k, v, malformed_ident):
                     _reject()
 
     parser = expat.ParserCreate()
@@ -908,8 +943,8 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool]:
     try:
         parser.Parse(xml_body, True)
     except _XmlAbort:
-        return {}, True
-    return attrs, state["rejected"]
+        return {}, True, True
+    return attrs, state["rejected"], malformed_ident[0]
 
 
 def _decode_image_content(value: object) -> tuple[str, str, bool]:
@@ -987,13 +1022,15 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         return None, False, False
     if len(raw_text) > MAX_IMAGE_XML_CHARS:
         return None, True, True
-    upper_raw = raw_text.upper()
+    body = raw_text.lstrip("\ufeff")
+    if not body:
+        return None, False, False
+    upper_raw = body.upper()
     if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
-    body = raw_text
     if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
-        if head.strip() and "<" in tail:
+        if head.strip() and "<" not in head and "\n" not in head and tail.lstrip().startswith("<"):
             body = tail
     has_img_hint = "<img" in body.lower()
     looks_like_xml = body.lstrip().startswith("<")
@@ -1007,7 +1044,7 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     conflict = False
     incomplete = False
     try:
-        attrs, conflict = _parse_xml_img_attrs_expat(body[start:])
+        attrs, conflict, incomplete = _parse_xml_img_attrs_expat(body[start:])
     except expat.ExpatError:
         attrs, conflict, incomplete = _parse_img_tag_attrs_fallback(body[start:])
     if conflict:
@@ -1043,12 +1080,21 @@ def extract_image_meta(raw_text: str) -> dict[str, object] | None:
     return meta
 
 
+def _has_reparse_or_unverifiable(path: Path) -> bool:
+    """Optional-discovery wrapper: treat unreadable/unverifiable ancestors as unsafe instead of crashing."""
+    try:
+        return wc._has_reparse_component(path)
+    except ValueError:
+        return True
+
+
 def resolve_ffmpeg() -> str | None:
     """Locate ``ffmpeg.exe`` strictly from local absolute ``PATH`` directories.
 
     Rejects implicit/explicit CWD entries, relative directories, UNC/network
-    drives, and unsafe reparse-point redirections (while still supporting valid
-    local package-manager links such as WinGet shims targeting local drives).
+    drives, and unsafe/unverifiable reparse-point redirections (while still
+    supporting valid local package-manager links such as WinGet shims targeting
+    local drives).
     """
     raw_path = os.environ.get("PATH", "")
     if not raw_path:
@@ -1067,7 +1113,7 @@ def resolve_ffmpeg() -> str | None:
             not entry_path.drive
             or wc._is_unsupported_output_namespace(entry_path)
             or not wc._is_local_drive_path(entry_path)
-            or wc._has_reparse_component(entry_path)
+            or _has_reparse_or_unverifiable(entry_path)
         ):
             continue
         if cwd is not None and wc._same_existing_path(entry_path, cwd):
@@ -1096,7 +1142,7 @@ def resolve_ffmpeg() -> str | None:
                 not canon_target.drive
                 or wc._is_unsupported_output_namespace(canon_target)
                 or not wc._is_local_drive_path(canon_target)
-                or wc._has_reparse_component(canon_target)
+                or _has_reparse_or_unverifiable(canon_target)
             ):
                 continue
             resolved_exe = Path(os.path.normpath(str(canon_target.absolute())))
@@ -1107,7 +1153,7 @@ def resolve_ffmpeg() -> str | None:
         if (
             wc._is_unsupported_output_namespace(resolved_exe)
             or not wc._is_local_drive_path(resolved_exe)
-            or wc._has_reparse_component(resolved_exe)
+            or _has_reparse_or_unverifiable(resolved_exe)
             or resolved_exe.suffix.lower() != ".exe"
         ):
             continue
@@ -1126,7 +1172,7 @@ def _is_safe_local_dir(path: Path, *, require_abs: bool = True) -> bool:
         return False
     if require_abs and not os.path.isabs(str(path)):
         return False
-    if wc._has_reparse_component(path):
+    if _has_reparse_or_unverifiable(path):
         return False
     try:
         return path.is_dir()
@@ -1280,7 +1326,7 @@ def _manifest_account_root_for_protection(decrypted_dir: Path) -> Path | None:
     ):
         return None
     account_root = _account_root_lexical(canon)
-    if wc._has_reparse_component(account_root):
+    if _has_reparse_or_unverifiable(account_root):
         return None
     return account_root
 
@@ -2082,14 +2128,29 @@ def _lstat_path_state(path: Path) -> tuple[str, os.stat_result | None]:
     return "other", st
 
 
-def _is_usable_dat_file(path: Path, allowed_root: Path) -> bool:
+def _is_usable_dat_file(
+    path: Path,
+    allowed_root: Path,
+    *,
+    error_flag: list[bool] | None = None,
+) -> bool:
     state, st = _lstat_path_state(path)
-    if state != "file" or st is None or st.st_size < 16:
+    if state != "file" or st is None:
+        if state in ("reparse", "error") and error_flag is not None:
+            error_flag[0] = True
+        return False
+    if st.st_size < 16:
         return False
     try:
         resolved = path.resolve()
-        return allowed_root in resolved.parents
+        if allowed_root in resolved.parents:
+            return True
+        if error_flag is not None:
+            error_flag[0] = True
+        return False
     except OSError:
+        if error_flag is not None:
+            error_flag[0] = True
         return False
 
 
@@ -2151,17 +2212,24 @@ def _collect_conversation_images(
                 + " AND ".join(filters)
             )
             for rowid, row_local_id, server_id, real_sender_id, create_time, sort_seq in conn.execute(sql, params):
+                if not isinstance(row_local_id, int) or isinstance(row_local_id, bool):
+                    continue
                 mid = f"{shard.name}:{target_table}:{row_local_id}"
                 if message_id is not None and mid != message_id:
                     continue
+                ct_valid = isinstance(create_time, int) and not isinstance(create_time, bool)
+                ss_valid = isinstance(sort_seq, int) and not isinstance(sort_seq, bool)
+                ct_key = (1, create_time) if ct_valid else (0, 0)
+                ss_key = (1, sort_seq) if ss_valid else (0, 0)
+                norm_ct = create_time if ct_valid else None
                 item = (
-                    create_time or 0,
-                    sort_seq or 0,
-                    row_local_id or 0,
+                    ct_key,
+                    ss_key,
+                    row_local_id,
                     shard.name,
                     target_table,
                     rowid,
-                    (shard, rowid, mid, row_local_id, server_id, real_sender_id, create_time),
+                    (shard, rowid, mid, row_local_id, server_id, real_sender_id, norm_ct),
                 )
                 if len(heap) < limit:
                     heapq.heappush(heap, item)
@@ -2173,6 +2241,7 @@ def _collect_conversation_images(
     for entry in selected_winners:
         winners_by_shard.setdefault(entry[0], []).append(entry)
 
+    max_blob_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
     record_by_key: dict[tuple[str, int], dict[str, object]] = {}
     for shard, entries in winners_by_shard.items():
         with closing(backend.ro_open(shard)) as conn:
@@ -2180,12 +2249,38 @@ def _collect_conversation_images(
                 row[0]: queries.as_text(row[1])
                 for row in conn.execute("SELECT rowid,user_name FROM Name2Id")
             }
-            body_sql = "SELECT message_content,compress_content FROM " + queries.quote(target_table) + " WHERE rowid=?"
+            # Enforce size caps inside SQLite BEFORE materializing TEXT/BLOB values in Python.
+            body_sql = (
+                "SELECT "
+                "CASE WHEN (typeof(message_content)='text' AND length(message_content)>?) "
+                "OR (typeof(message_content)='blob' AND length(message_content)>?) THEN 1 ELSE 0 END, "
+                "CASE WHEN (typeof(message_content)='text' AND length(message_content)>?) "
+                "OR (typeof(message_content)='blob' AND length(message_content)>?) THEN NULL ELSE message_content END, "
+                "CASE WHEN (typeof(compress_content)='text' AND length(compress_content)>?) "
+                "OR (typeof(compress_content)='blob' AND length(compress_content)>?) THEN 1 ELSE 0 END, "
+                "CASE WHEN (typeof(compress_content)='text' AND length(compress_content)>?) "
+                "OR (typeof(compress_content)='blob' AND length(compress_content)>?) THEN NULL ELSE compress_content END "
+                "FROM " + queries.quote(target_table) + " WHERE rowid=?"
+            )
             for _, rowid, mid, row_local_id, server_id, real_sender_id, create_time in entries:
-                body_row = conn.execute(body_sql, (rowid,)).fetchone()
-                msg_raw = body_row[0] if body_row is not None else None
-                comp_raw = body_row[1] if body_row is not None else None
-                text, primary_status, primary_oversized = _decode_image_content(msg_raw)
+                body_row = conn.execute(
+                    body_sql,
+                    (
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        rowid,
+                    ),
+                ).fetchone()
+                msg_over_sql = bool(body_row[0]) if body_row is not None else False
+                msg_raw = body_row[1] if body_row is not None else None
+                comp_over_sql = bool(body_row[2]) if body_row is not None else False
+                comp_raw = body_row[3] if body_row is not None else None
+                if msg_over_sql:
+                    text, primary_status, primary_oversized = "", "oversized_unresolved", True
+                else:
+                    text, primary_status, primary_oversized = _decode_image_content(msg_raw)
                 primary_meta, primary_conflict, primary_incomplete = _extract_image_meta_with_status(text)
                 if primary_oversized:
                     primary_conflict = True
@@ -2195,8 +2290,12 @@ def _collect_conversation_images(
                 fallback_meta: dict[str, object] | None = None
                 fallback_conflict = False
                 fallback_incomplete = False
-                has_fallback_raw = comp_raw is not None and comp_raw not in ("", b"")
-                if has_fallback_raw:
+                has_fallback_raw = comp_over_sql or (comp_raw is not None and comp_raw not in ("", b""))
+                if comp_over_sql:
+                    fallback_text, fallback_status, fallback_oversized = "", "oversized_unresolved", True
+                    fallback_conflict = True
+                    fallback_incomplete = True
+                elif has_fallback_raw:
                     fallback_text, fallback_status, fallback_oversized = _decode_image_content(comp_raw)
                     if fallback_text:
                         fallback_meta, fallback_conflict, fallback_incomplete = _extract_image_meta_with_status(fallback_text)
@@ -2405,20 +2504,26 @@ def _locate_and_decrypt_message(
     kvcomm_dir: Path | None = None,
     transcode_wxgf: bool = True,
 ) -> dict[str, object]:
-    send_time = int(msg["send_time"] or 0)
+    raw_send_time = msg.get("send_time")
+    has_valid_send_time = isinstance(raw_send_time, int) and not isinstance(raw_send_time, bool) and raw_send_time > 0
+    send_time = int(raw_send_time) if has_valid_send_time else 0
     local_id = int(msg["local_id"])
     img_meta = msg.get("image_meta") if isinstance(msg.get("image_meta"), dict) else None
 
     chat_attach_dir = account_dir / "msg" / "attach" / chat_hash
     scan_budget = [MAX_ATTACH_SCAN_ENTRIES]
     scan_truncated = [False]
-    initial_months = _month_candidates(send_time)
-    month_files = _gather_dat_files(
-        chat_attach_dir,
-        initial_months,
-        all_months=False,
-        budget_left=scan_budget,
-        truncated_flag=scan_truncated,
+    initial_months = _month_candidates(send_time) if has_valid_send_time else []
+    month_files = (
+        _gather_dat_files(
+            chat_attach_dir,
+            initial_months,
+            all_months=False,
+            budget_left=scan_budget,
+            truncated_flag=scan_truncated,
+        )
+        if initial_months
+        else []
     )
     other_months_cache: list[Path] | None = None
 
@@ -2432,7 +2537,7 @@ def _locate_and_decrypt_message(
                 budget_left=scan_budget,
                 truncated_flag=scan_truncated,
                 exclude_months=set(initial_months),
-                target_send_time=send_time,
+                target_send_time=send_time if has_valid_send_time else None,
             )
         return other_months_cache
 
@@ -2485,6 +2590,11 @@ def _locate_and_decrypt_message(
         nonlocal decrypt_budget_used, budget_exhausted
         if candidate in evidence_by_path:
             return evidence_by_path[candidate], False
+        c_state, _ = _lstat_path_state(candidate)
+        if c_state in ("reparse", "error"):
+            scan_truncated[0] = True
+            evidence_by_path[candidate] = None
+            return None, False
         try:
             resolved = candidate.resolve()
         except OSError:
@@ -2725,7 +2835,14 @@ def _locate_and_decrypt_message(
             match_method = "exact_md5"
 
     # Tier 3: verified decrypted exact_size fallback across full eligible scope
-    if matched_file is None and _has_any_size_meta() and not meta_unresolved and not budget_exhausted and not scan_truncated[0]:
+    if (
+        matched_file is None
+        and has_valid_send_time
+        and _has_any_size_meta()
+        and not meta_unresolved
+        and not budget_exhausted
+        and not scan_truncated[0]
+    ):
         other_pool = _get_other_months()
         if not scan_truncated[0]:
             matched_file, match_method = _find_exact_size_fallback(month_files, other_pool)
@@ -2740,6 +2857,10 @@ def _locate_and_decrypt_message(
         if meta_unresolved:
             raise RuntimeError(
                 f"消息 #{local_id} 的图片元数据未完整解析，拒绝仅凭尺寸或时间戳猜测匹配；请使用 --dat 直接指定文件。"
+            )
+        if not has_valid_send_time:
+            raise RuntimeError(
+                f"消息 #{local_id} 缺少有效时间戳且未找到 MD5 精确匹配，拒绝弱匹配；请使用 --dat 直接指定文件。"
             )
         if not month_files:
             raise RuntimeError(
@@ -2803,7 +2924,7 @@ def _locate_and_decrypt_message(
         name_key = sib.name.casefold()
         if name_key in seen_sib_names:
             continue
-        if _is_usable_dat_file(sib, resolved_root):
+        if _is_usable_dat_file(sib, resolved_root, error_flag=scan_truncated):
             seen_sib_names.add(name_key)
             raw_siblings.append(sib)
 
@@ -2872,7 +2993,7 @@ def _locate_and_decrypt_message(
             # and bounded temporal proximity (<= 7d).
             if _stem_key(sib) in contradicted_stems:
                 continue
-            if _safe_diff(sib, track_error=False) > EXACT_SIZE_MAX_SKEW_SECONDS:
+            if _safe_diff(sib) > EXACT_SIZE_MAX_SKEW_SECONDS:
                 continue
             if not sib_exp or sib_size not in sib_exp:
                 continue
@@ -2884,6 +3005,21 @@ def _locate_and_decrypt_message(
         if _safe_diff(sib) > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
             continue
         eligible_siblings.append(sib)
+
+    # Final completeness check after sibling probing & inspection:
+    # if any sibling hit an access/reparse error or budget limit, keep ONLY verified exact-MD5
+    # matches (no different-digest promotion), and fail closed on weak size/timestamp matches.
+    if scan_truncated[0] or budget_exhausted:
+        if match_method == "exact_md5":
+            eligible_siblings = [
+                sib
+                for sib in eligible_siblings
+                if (sib_ev := evidence_by_path.get(sib)) is not None and target_md5 and sib_ev[0] == target_md5
+            ]
+        else:
+            raise RuntimeError(
+                f"消息 #{local_id} 在复验同干图片变体时遇到访问失败或预算上限，拒绝弱匹配输出；请使用 --dat 直接指定文件。"
+            )
 
     if not eligible_siblings:
         raise RuntimeError(f"消息 #{local_id} 的已匹配图片候选均未通过复验，已拒绝输出")
@@ -3167,7 +3303,6 @@ def dispatch(args) -> int:
         limit=fetch_limit,
     )
 
-    protected_manifest_account = _manifest_account_root_for_protection(directory)
     inferred_account = _infer_account_dir_from_snapshot(directory)
     explicit_account = None
     if account_dir_arg:
@@ -3216,6 +3351,7 @@ def dispatch(args) -> int:
     if not records:
         raise RuntimeError(f"会话 {resolved_name} 中未找到匹配的图片消息")
 
+    protected_manifest_account = _manifest_account_root_for_protection(directory)
     out_dir = Path(out_dir_arg)
     protected_roots: list[Path] = [directory]
     snap_db_dir = directory / "db"
