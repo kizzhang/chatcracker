@@ -370,8 +370,14 @@ class WeChatImageTests(unittest.TestCase):
         self.assertEqual(img._extract_image_meta_with_status(comment_unclosed_img), (None, True, True))
         parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'>a & b<img length="1600"/></parent>'
         self.assertEqual(img._extract_image_meta_with_status(parent_attr_fake), ({"length": 1600}, False, False))
-        # Truncated XML with BOM / unclosed parent / no <img> fails closed; BOM + CDATA :\n cannot inject fake <img>
-        for bad_xml in ("\ufeff<msg><im", "<msg>", "<msg><x/>"):
+        # Truncated XML with BOM / sender-prefixed BOM / unclosed parent / mismatched closing tag fails closed
+        for bad_xml in (
+            "\ufeff<msg><im",
+            "bob:\n\ufeff<msg><im",
+            "<msg>",
+            "<msg><x/>",
+            '<msg><img length="2048"/></wrong>',
+        ):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
         self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
@@ -1217,6 +1223,10 @@ class WeChatImageTests(unittest.TestCase):
                         prefer="best",
                         kvcomm_dir=kvcomm,
                     )
+            # Transient lstat PermissionError inside decrypt_dat_file() itself must fail closed too
+            with patch.object(img, "_lstat_path_state", return_value=("error", None)):
+                with self.assertRaises(PermissionError):
+                    img.decrypt_dat_file(p_ls_t, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
@@ -1413,10 +1423,11 @@ class WeChatImageTests(unittest.TestCase):
             p_decoy_t.unlink()
             p_decoy_m.unlink()
 
-            # 8. Oversized SQLite blobs enforced inside SQLite (zero Python materialization)
-            #    AND mixed SQLite ordering types ('bad' create_time) never crash heap selection
+            # 8. Oversized SQLite blobs, NUL-prefixed TEXT, and oversized identity/ordering columns
+            #    are enforced inside SQLite (zero Python materialization); --since excludes non-int timestamps
             import tracemalloc
             big_blob = b"Z" * (4 * 1024 * 1024)
+            nul_big_text = "\x00" + ("A" * (4 * 1024 * 1024))
             with writable(db / "message/message_0.db") as c:
                 c.execute(
                     f"INSERT INTO {table} VALUES(19,1900,1,?,12,3,?,?)",
@@ -1426,20 +1437,36 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(20,2000,1,'bad',13,3,?,NULL)",
                     (f'<msg><img length="{len(mid_jpg)}"/></msg>',),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(21,?,1,?,14,3,?,NULL)",
+                    (big_blob, send_time + 210, nul_big_text),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(22,2200,1,?,15,3,?,NULL)",
+                    (b"bad", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
+                )
             tracemalloc.start()
             try:
                 _, _, _, _, big_recs = img._collect_conversation_images(snap, "alice", local_id=19, limit=1)
+                _, _, _, _, nul_recs = img._collect_conversation_images(snap, "alice", local_id=21, limit=1)
                 _, peak_sql_blob = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
             self.assertLess(peak_sql_blob, 2 * 1024 * 1024)
             self.assertTrue(big_recs[0]["meta_unresolved"])
             self.assertIn("oversized_unresolved", big_recs[0]["parse_status"])
+            self.assertTrue(nul_recs[0]["meta_unresolved"])
+            self.assertIsNone(nul_recs[0]["server_id"])
+            self.assertIn("oversized_unresolved", nul_recs[0]["parse_status"])
+
+            # --since strictly excludes TEXT/BLOB invalid create_time rows
+            _, _, _, _, since_recs = img._collect_conversation_images(snap, "alice", since=send_time + 500, limit=10)
+            self.assertEqual(since_recs, [])
 
             # Mixed int/'bad' create_time across conversation does not raise TypeError;
             # invalid-timestamp row refuses weak exact_size fallback
             _, _, _, _, top_recs = img._collect_conversation_images(snap, "alice", limit=1)
-            self.assertEqual(top_recs[0]["local_id"], 19)
+            self.assertEqual(top_recs[0]["local_id"], 21)
             _, _, _, _, bad_ts_recs = img._collect_conversation_images(snap, "alice", local_id=20, limit=1)
             self.assertIsNone(bad_ts_recs[0]["send_time"])
             with self.assertRaisesRegex(RuntimeError, "缺少有效时间戳"):

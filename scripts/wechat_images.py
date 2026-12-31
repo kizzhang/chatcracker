@@ -755,7 +755,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     tags_seen = 0
     elements_seen = 0
     attrs_seen = 0
-    open_depth = 0
+    open_tags: list[str] = []
     had_truncated_img = False
 
     while i < n:
@@ -785,14 +785,15 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             close_m = _XML_ATTR_NAME_RE.match(body, i + 2)
             if not close_m:
                 return {}, True, False
+            close_name = close_m.group(0).lower()
             j = close_m.end()
             while j < n and body[j].isspace():
                 j += 1
             if j >= n or body[j] != ">":
                 return {}, True, False
-            if open_depth <= 0:
+            if not open_tags or open_tags[-1] != close_name:
                 return {}, True, False
-            open_depth -= 1
+            open_tags.pop()
             i = j + 1
             continue
         if body.startswith("<!", i):
@@ -887,7 +888,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
                 return {}, True, False
             had_truncated_img = True
         elif not self_closing:
-            open_depth += 1
+            open_tags.append(tag_name)
         if is_img:
             for k, v in tag_attrs.items():
                 if not _record_img_attr(attrs, k, v, malformed_ident):
@@ -896,7 +897,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     if tags_seen == 0:
         # Malformed/truncated XML with no recoverable <img> markup must fail closed.
         return {}, True, False
-    if open_depth > 0:
+    if open_tags:
         had_truncated_img = True
     return attrs, False, (had_truncated_img or malformed_ident[0])
 
@@ -1030,8 +1031,9 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         return None, True, True
     if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
-        if head.strip() and "<" not in head and "\n" not in head and tail.lstrip().startswith("<"):
-            body = tail
+        tail_clean = tail.lstrip("\ufeff")
+        if head.strip() and "<" not in head and "\n" not in head and tail_clean.lstrip().startswith("<"):
+            body = tail_clean
     has_img_hint = "<img" in body.lower()
     looks_like_xml = body.lstrip().startswith("<")
     if not has_img_hint and not looks_like_xml:
@@ -2023,6 +2025,10 @@ def decrypt_dat_bytes(
     }
 
 
+class _DatReparseError(ValueError):
+    """Raised when a candidate ``.dat`` path resolves to a reparse point at open time."""
+
+
 def decrypt_dat_file(
     dat_path: Path,
     aes: WindowsAesEcb,
@@ -2035,7 +2041,9 @@ def decrypt_dat_file(
 ) -> dict[str, object]:
     state, _ = _lstat_path_state(dat_path)
     if state == "reparse":
-        raise ValueError(f"拒绝读取重解析点图片文件：{dat_path.name}")
+        raise _DatReparseError(f"拒绝读取重解析点图片文件：{dat_path.name}")
+    if state == "error":
+        raise PermissionError(f"无法校验图片文件访问状态：{dat_path.name}")
     with dat_path.open("rb") as stream:
         st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -2154,6 +2162,13 @@ def _is_usable_dat_file(
         return False
 
 
+def _sql_byte_len_expr(col: str) -> str:
+    """Return a SQLite expression measuring exact byte length even with embedded NULs."""
+    if sqlite3.sqlite_version_info >= (3, 43, 0):
+        return f"octet_length({col})"
+    return f"length(CAST({col} AS BLOB))"
+
+
 def _collect_conversation_images(
     directory: Path,
     conversation: str,
@@ -2192,21 +2207,34 @@ def _collect_conversation_images(
             }
             if target_table not in tables:
                 continue
-            filters: list[str] = ["(typeof(local_type)='integer' AND (local_type & 4294967295)=3)"]
+            filters: list[str] = [
+                "(typeof(local_type)='integer' AND (local_type & 4294967295)=3)",
+                "typeof(local_id)='integer'",
+            ]
             params: list[object] = []
             if local_id is not None:
                 filters.append("local_id=?")
                 params.append(local_id)
+            if since is not None or until is not None:
+                filters.append("typeof(create_time)='integer'")
             if since is not None:
                 filters.append("create_time>=?")
                 params.append(since)
             if until is not None:
                 filters.append("create_time<=?")
                 params.append(until)
-            # Stream lightweight identity/ordering columns only (no ORDER BY temp B-tree,
-            # so raw message_content / compress_content never spill into SQLite temp storage).
+            # Stream lightweight, SQLite-type-and-size-bounded identity/ordering columns only
+            # (zero ORDER BY temp B-tree and zero multi-megabyte BLOB/TEXT materialization).
+            srv_bytes = _sql_byte_len_expr("server_id")
             sql = (
-                "SELECT rowid,local_id,server_id,real_sender_id,create_time,sort_seq FROM "
+                "SELECT rowid,local_id,"
+                f"CASE WHEN typeof(server_id)='integer' THEN server_id "
+                f"WHEN typeof(server_id)='text' AND length(server_id)<=128 AND {srv_bytes}<=256 THEN server_id "
+                "ELSE NULL END,"
+                "CASE WHEN typeof(real_sender_id)='integer' THEN real_sender_id ELSE NULL END,"
+                "CASE WHEN typeof(create_time)='integer' THEN create_time ELSE NULL END,"
+                "CASE WHEN typeof(sort_seq)='integer' THEN sort_seq ELSE NULL END "
+                "FROM "
                 + queries.quote(target_table)
                 + " WHERE "
                 + " AND ".join(filters)
@@ -2242,34 +2270,46 @@ def _collect_conversation_images(
         winners_by_shard.setdefault(entry[0], []).append(entry)
 
     max_blob_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
+    msg_bytes = _sql_byte_len_expr("message_content")
+    comp_bytes = _sql_byte_len_expr("compress_content")
+    uname_bytes = _sql_byte_len_expr("user_name")
     record_by_key: dict[tuple[str, int], dict[str, object]] = {}
     for shard, entries in winners_by_shard.items():
         with closing(backend.ro_open(shard)) as conn:
             sender_map = {
                 row[0]: queries.as_text(row[1])
-                for row in conn.execute("SELECT rowid,user_name FROM Name2Id")
+                for row in conn.execute(
+                    "SELECT rowid,"
+                    f"CASE WHEN (typeof(user_name)='text' AND length(user_name)<=512 AND {uname_bytes}<=1024) "
+                    "OR (typeof(user_name)='blob' AND length(user_name)<=1024) THEN user_name ELSE '' END "
+                    "FROM Name2Id"
+                )
             }
-            # Enforce size caps inside SQLite BEFORE materializing TEXT/BLOB values in Python.
+            # Enforce BOTH char and exact byte limits inside SQLite BEFORE materializing
+            # TEXT/BLOB values in Python (handles embedded NULs and invalid UTF-8 continuations).
+            msg_over_expr = (
+                f"((typeof(message_content)='text' AND (length(message_content)>? OR {msg_bytes}>?)) "
+                "OR (typeof(message_content)='blob' AND length(message_content)>?))"
+            )
+            comp_over_expr = (
+                f"((typeof(compress_content)='text' AND (length(compress_content)>? OR {comp_bytes}>?)) "
+                "OR (typeof(compress_content)='blob' AND length(compress_content)>?))"
+            )
             body_sql = (
-                "SELECT "
-                "CASE WHEN (typeof(message_content)='text' AND length(message_content)>?) "
-                "OR (typeof(message_content)='blob' AND length(message_content)>?) THEN 1 ELSE 0 END, "
-                "CASE WHEN (typeof(message_content)='text' AND length(message_content)>?) "
-                "OR (typeof(message_content)='blob' AND length(message_content)>?) THEN NULL ELSE message_content END, "
-                "CASE WHEN (typeof(compress_content)='text' AND length(compress_content)>?) "
-                "OR (typeof(compress_content)='blob' AND length(compress_content)>?) THEN 1 ELSE 0 END, "
-                "CASE WHEN (typeof(compress_content)='text' AND length(compress_content)>?) "
-                "OR (typeof(compress_content)='blob' AND length(compress_content)>?) THEN NULL ELSE compress_content END "
+                f"SELECT CASE WHEN {msg_over_expr} THEN 1 ELSE 0 END, "
+                f"CASE WHEN {msg_over_expr} THEN NULL ELSE message_content END, "
+                f"CASE WHEN {comp_over_expr} THEN 1 ELSE 0 END, "
+                f"CASE WHEN {comp_over_expr} THEN NULL ELSE compress_content END "
                 "FROM " + queries.quote(target_table) + " WHERE rowid=?"
             )
             for _, rowid, mid, row_local_id, server_id, real_sender_id, create_time in entries:
                 body_row = conn.execute(
                     body_sql,
                     (
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
+                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
                         rowid,
                     ),
                 ).fetchone()
@@ -2626,7 +2666,7 @@ def _locate_and_decrypt_message(
                 tuple(dec["file_id"]),  # type: ignore[arg-type]
                 str(resolved),
             )
-        except OSError:
+        except (OSError, _DatReparseError):
             scan_truncated[0] = True
             ev = None
         except Exception:
@@ -3113,7 +3153,7 @@ def _locate_and_decrypt_message(
         "conversation_name": msg["conversation_name"],
         "sender_id": msg["sender_id"],
         "sender_name": msg["sender_name"],
-        "send_time": send_time,
+        "send_time": raw_send_time if has_valid_send_time else None,
         "send_time_iso_utc": msg["send_time_iso_utc"],
         "match_method": reported_method,
         "variant": variant,
