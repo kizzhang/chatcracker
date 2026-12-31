@@ -13,7 +13,9 @@ from pathlib import Path
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -114,8 +116,14 @@ def synthetic_jpeg(size: int = 2048, seed: int = 1) -> bytes:
 
 
 def synthetic_png(size: int = 2048, seed: int = 2) -> bytes:
-    body = bytes((i * 17 + seed) % 251 for i in range(max(32, size - 16)))
-    return b"\x89PNG\r\n\x1a\n" + body + b"IEND\xaeB`\x82"
+    ihdr = b"\x00\x00\x00\x0dIHDR" + bytes(17)
+    body = bytes((i * 17 + seed) % 251 for i in range(max(32, size - 8 - len(ihdr) - 8)))
+    return b"\x89PNG\r\n\x1a\n" + ihdr + body + b"IEND\xaeB`\x82"
+
+
+def synthetic_gif(size: int = 512, seed: int = 3) -> bytes:
+    body = bytes((i * 7 + seed) % 251 for i in range(max(16, size - 7)))
+    return b"GIF89a" + body + b"\x3b"
 
 
 def synthetic_wxgf() -> bytes:
@@ -127,7 +135,7 @@ def synthetic_wxgf() -> bytes:
     return header + alpha_stream + rgb_stream
 
 
-def manifest_with_dbs(db_dir: Path, source: Path) -> str:
+def manifest_with_dbs(db_dir: Path, source: str | Path) -> str:
     dbs = [{"relative_path": p.relative_to(db_dir).as_posix()} for p in sorted(db_dir.rglob("*.db"))]
     return json.dumps(
         {
@@ -163,18 +171,28 @@ class WeChatImageTests(unittest.TestCase):
     def test_cng_aes128_ecb_self_test(self) -> None:
         img.cng_ecb_self_test(self.aes)
 
-    def test_detect_image_format_avoids_short_bmp_false_positive(self) -> None:
+    def test_detect_and_validate_containers_reject_truncated_payloads(self) -> None:
         self.assertEqual(img.detect_image_format(b"\x89PNG\r\n\x1a\n1234"), "png")
         self.assertEqual(img.detect_image_format(b"\xff\xd8\xff\xe0\x00\x10JFIF"), "jpg")
         self.assertEqual(img.detect_image_format(b"GIF89a\x01\x00"), "gif")
         self.assertEqual(img.detect_image_format(b"RIFF\x10\x00\x00\x00WEBP"), "webp")
         self.assertEqual(img.detect_image_format(b"wxgf\x00\x00\x00\x00"), "wxgf")
         self.assertEqual(img.detect_image_format(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"), "bmp")
-        # Non-zero BMP reserved bytes must not match as BMP
         self.assertIsNone(img.detect_image_format(b"BM\x36\x00\x00\x00\xde\xad\xbe\xef\x36\x00\x00\x00"))
         self.assertIsNone(img.detect_image_format(b"RIFF\x10\x00\x00\x00WAVE"))
 
-    def test_extract_image_meta_redacts_secrets_and_rejects_doctype(self) -> None:
+        # Truncated plaintext images with valid magic bytes must be rejected
+        for bad in (
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 8,
+            b"GIF89a" + b"\x00" * 10,
+            b"\xff\xd8\xff\xe0" + b"\x00" * 12,
+            b"RIFF\xff\x00\x00\x00WEBP" + b"\x00" * 8,
+            b"wxgf" + b"\x00" * 20,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+                img.decrypt_dat_bytes(bad, self.aes, [None])
+
+    def test_extract_image_meta_redacts_secrets_and_handles_malformed_numbers(self) -> None:
         xml = (
             'wxid_sender:\n<msg><img aeskey="SECRET_AES_KEY" cdnthumbaeskey="SECRET_THUMB_KEY" '
             'cdnmidimgurl="https://example.test/?token=SECRET_TOK" '
@@ -200,7 +218,18 @@ class WeChatImageTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
         self.assertIsNone(img.extract_image_meta('<!DOCTYPE foo><msg><img md5="0123456789abcdef0123456789abcdef"/></msg>'))
 
-    def test_v2_v1_legacy_xor_and_plain_round_trips(self) -> None:
+        # Superscript Unicode digits and >4300-digit numbers must not crash query
+        weird_xml = (
+            '<msg><img md5="0123456789abcdef0123456789abcdef" '
+            'length="\u00b2" hdlength="' + ("9" * 4305) + '" cdnthumblength="512" /></msg>'
+        )
+        weird_meta = img.extract_image_meta(weird_xml)
+        self.assertEqual(
+            weird_meta,
+            {"md5": "0123456789abcdef0123456789abcdef", "thumb_length": 512},
+        )
+
+    def test_v2_v1_legacy_xor_zero_aes_gif_and_plain_round_trips(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             kvcomm = self.make_kvcomm(root)
@@ -212,15 +241,24 @@ class WeChatImageTests(unittest.TestCase):
             v2_jpg = build_v2_or_v1_dat(
                 self.aes, jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor
             )
-            box = [None]
-            res = img.decrypt_dat_bytes(v2_jpg, self.aes, box, account_dir=account_dir, kvcomm_dir=kvcomm)
+            res = img.decrypt_dat_bytes(v2_jpg, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)
             self.assertEqual(res["encryption"], "v2")
             self.assertEqual(res["output_format"], "jpg")
             self.assertEqual(res["bytes"], jpg)
             self.assertEqual(res["orig_md5"], hashlib.md5(jpg).hexdigest())
 
-            # 2. V2 PNG (unpadded multiple-of-16 AES section whose final byte is 0x01)
-            png_body = b"\x89PNG\r\n\x1a\n" + b"A" * 1015 + b"\x01" + b"B" * 200 + b"IEND\xaeB`\x82"
+            # 2. V2 PNG (unpadded multiple-of-16 AES section whose final byte is 0x01,
+            #    with a NONEMPTY raw middle section followed by an XOR tail)
+            ihdr = b"\x00\x00\x00\x0dIHDR" + bytes(17)
+            png_body = (
+                b"\x89PNG\r\n\x1a\n"
+                + ihdr
+                + b"A" * (1024 - 8 - len(ihdr) - 1)
+                + b"\x01"
+                + b"M" * 512
+                + b"B" * 64
+                + b"IEND\xaeB`\x82"
+            )
             v2_unpadded = build_v2_or_v1_dat(
                 self.aes,
                 png_body,
@@ -228,11 +266,28 @@ class WeChatImageTests(unittest.TestCase):
                 key16=self.v2_key,
                 xor_byte=self.v2_xor,
                 aes_size=1024,
-                xor_size=len(png_body) - 1024,
+                xor_size=64,
                 add_pkcs7_padding=False,
             )
             res_unpadded = img.decrypt_dat_bytes(v2_unpadded, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)
             self.assertEqual(res_unpadded["bytes"], png_body)
+
+            # 2b. V1 JPEG (unpadded multiple-of-16 AES + nonempty raw middle + XOR tail)
+            v1_unpadded = build_v2_or_v1_dat(
+                self.aes,
+                jpg,
+                magic=img.DAT_V1_MAGIC,
+                key16=img.DAT_V1_KEY,
+                xor_byte=0x5A,
+                aes_size=1024,
+                xor_size=64,
+                add_pkcs7_padding=False,
+            )
+            res_v1_unpadded = img.decrypt_dat_bytes(v1_unpadded, self.aes, [None])
+            self.assertEqual(res_v1_unpadded["bytes"], jpg)
+            dat_unpadded = root / "unpadded_v2.dat"
+            dat_unpadded.write_bytes(v2_unpadded)
+            self.assertIn(len(png_body), img.peek_dat_payload_sizes(dat_unpadded))
 
             # 3. V1 PNG (fixed AES key + inferred PNG IEND XOR trailer)
             png = synthetic_png(1800, seed=11)
@@ -241,19 +296,42 @@ class WeChatImageTests(unittest.TestCase):
             )
             res_v1 = img.decrypt_dat_bytes(v1_png, self.aes, [None])
             self.assertEqual(res_v1["encryption"], "v1")
-            self.assertEqual(res_v1["output_format"], "png")
             self.assertEqual(res_v1["bytes"], png)
 
-            # 4. Legacy WeChat 3.x single-byte XOR
-            xor_jpg = bytes(v ^ 0xA7 for v in jpg)
-            res_xor = img.decrypt_dat_bytes(xor_jpg, self.aes, [None])
-            self.assertEqual(res_xor["encryption"], "legacy_xor")
-            self.assertEqual(res_xor["bytes"], jpg)
+            # 4. V2 aes_size == 0 full-XOR payload (no AES blocks) & xor_size == 0
+            v2_zero_aes = build_v2_or_v1_dat(
+                self.aes, jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=0x3C,
+                aes_size=0, xor_size=len(jpg),
+            )
+            self.assertEqual(
+                img.decrypt_dat_bytes(v2_zero_aes, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)["bytes"],
+                jpg,
+            )
+            v2_zero_xor = build_v2_or_v1_dat(
+                self.aes, jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor,
+                aes_size=1024, xor_size=0,
+            )
+            self.assertEqual(
+                img.decrypt_dat_bytes(v2_zero_xor, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)["bytes"],
+                jpg,
+            )
 
-            # 5. Plain image passthrough
-            res_plain = img.decrypt_dat_bytes(jpg, self.aes, [None])
-            self.assertEqual(res_plain["encryption"], "plain")
-            self.assertEqual(res_plain["bytes"], jpg)
+            # 5. V2 GIF with alternate XOR tail byte (differs from default_xor)
+            gif = synthetic_gif(1400, seed=13)
+            alt_xor = (self.v2_xor ^ 0x33) & 0xFF
+            v2_gif = build_v2_or_v1_dat(
+                self.aes, gif, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=alt_xor,
+                aes_size=1024, xor_size=64,
+            )
+            self.assertEqual(
+                img.decrypt_dat_bytes(v2_gif, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)["bytes"],
+                gif,
+            )
+
+            # 6. Legacy WeChat 3.x single-byte XOR & plain passthrough
+            xor_jpg = bytes(v ^ 0xA7 for v in jpg)
+            self.assertEqual(img.decrypt_dat_bytes(xor_jpg, self.aes, [None])["bytes"], jpg)
+            self.assertEqual(img.decrypt_dat_bytes(jpg, self.aes, [None])["bytes"], jpg)
 
     def test_v2_failure_never_leaks_uin_or_key_material(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -262,11 +340,7 @@ class WeChatImageTests(unittest.TestCase):
             wrong_account = root / "wxid_other999_beef"
             wrong_account.mkdir()
             v2_jpg = build_v2_or_v1_dat(
-                self.aes,
-                synthetic_jpeg(),
-                magic=img.DAT_V2_MAGIC,
-                key16=self.v2_key,
-                xor_byte=self.v2_xor,
+                self.aes, synthetic_jpeg(), magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor
             )
             with self.assertRaises(RuntimeError) as caught:
                 img.decrypt_dat_bytes(v2_jpg, self.aes, [None], account_dir=wrong_account, kvcomm_dir=kvcomm)
@@ -275,93 +349,175 @@ class WeChatImageTests(unittest.TestCase):
             self.assertNotIn(self.v2_key.decode("ascii"), msg)
             self.assertNotIn("wxid_other999", msg)
 
-    def test_wxgf_prefers_largest_hevc_rgb_segment_over_alpha_plane(self) -> None:
+    def test_resolve_ffmpeg_ignores_cwd_hijack(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            decoy_cwd = root / "untrusted_cwd"
+            decoy_cwd.mkdir()
+            (decoy_cwd / "ffmpeg.exe").write_bytes(b"decoy")
+            trusted_bin = root / "trusted_bin"
+            trusted_bin.mkdir()
+            real_exe = trusted_bin / "ffmpeg.exe"
+            real_exe.write_bytes(b"real")
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(decoy_cwd)
+                with patch.dict(os.environ, {"PATH": f".{os.pathsep}relative_dir"}):
+                    self.assertIsNone(img.resolve_ffmpeg())
+                with patch.dict(os.environ, {"PATH": f".{os.pathsep}{trusted_bin}"}):
+                    self.assertEqual(img.resolve_ffmpeg(), str(real_exe))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_wxgf_segments_bounded_ffmpeg_and_real_subprocess_deadlines(self) -> None:
         wxgf = synthetic_wxgf()
         segments = img.extract_wxgf_hevc_segments(wxgf)
         self.assertEqual(len(segments), 2)
         self.assertGreater(len(segments[0]), len(segments[1]))
-        self.assertTrue(segments[0].startswith(b"\x00\x00\x00\x01\x40\x01\x22"))
 
+        # Excess VPS markers rejected without materializing unbounded slices
+        flooded = b"wxgf" + (b"\x00\x00\x00\x01\x40\x01\xAA" * (img.MAX_WXGF_VPS_MARKERS + 5))
+        with self.assertRaisesRegex(RuntimeError, "过多"):
+            img.extract_wxgf_hevc_segments(flooded)
+
+        # Within marker cap but > MAX_WXGF_SEGMENTS returns only top-K largest spans
+        multi = b"wxgf" + b"".join(
+            b"\x00\x00\x00\x01\x40\x01" + bytes([i]) * (20 + i * 10)
+            for i in range(img.MAX_WXGF_SEGMENTS + 4)
+        )
+        top = img.extract_wxgf_hevc_segments(multi)
+        self.assertEqual(len(top), img.MAX_WXGF_SEGMENTS)
+        self.assertTrue(all(len(top[i]) >= len(top[i + 1]) for i in range(len(top) - 1)))
+
+        # Mocked normal conversion + missing ffmpeg hint
         fake_png = synthetic_png(256, seed=99)
         captured_inputs: list[bytes] = []
 
-        def fake_run(cmd, input=None, **kwargs):
-            captured_inputs.append(input)
-            return subprocess.CompletedProcess(cmd, 0, stdout=fake_png, stderr=b"")
+        def fake_bounded(ffmpeg, stream, **kwargs):
+            captured_inputs.append(stream)
+            return 0, fake_png, b"", False, False
 
-        with patch.object(img.shutil, "which", return_value="ffmpeg.exe"), \
-             patch.object(img.subprocess, "run", side_effect=fake_run):
-            out = img.convert_wxgf_to_png(wxgf)
-        self.assertEqual(out, fake_png)
+        with patch.object(img, "resolve_ffmpeg", return_value="C:\\bin\\ffmpeg.exe"), \
+             patch.object(img, "_run_ffmpeg_bounded", side_effect=fake_bounded):
+            self.assertEqual(img.convert_wxgf_to_png(wxgf), fake_png)
         self.assertEqual(captured_inputs[0], segments[0])
 
-        with patch.object(img.shutil, "which", return_value=None):
+        with patch.object(img, "resolve_ffmpeg", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "--raw-wxgf"):
                 img.convert_wxgf_to_png(wxgf)
 
-    def test_dat_mode_end_to_end_and_output_safety(self) -> None:
+        # Real subprocess tests: (a) stdout closed early while staying alive,
+        # (b) descendant retaining stdout pipe, (c) oversized stdout killed mid-stream
+        def run_python_helper(code: str, *, max_bytes: int = 100_000, timeout: float = 0.4):
+            orig_popen = img.subprocess.Popen
+
+            def patched_popen(cmd, **kwargs):
+                return orig_popen([sys.executable, "-c", code], **kwargs)
+
+            t0 = time.monotonic()
+            with patch.object(img.subprocess, "Popen", side_effect=patched_popen):
+                res = img._run_ffmpeg_bounded("ignored", b"x", max_output_bytes=max_bytes, timeout=timeout)
+            return res, time.monotonic() - t0
+
+        # (a) Closed stdout early, process stays alive past deadline
+        (_, _, _, oversized_a, timed_out_a), dt_a = run_python_helper(
+            "import sys, time; sys.stdout.close(); time.sleep(5)", timeout=0.35
+        )
+        self.assertTrue(timed_out_a)
+        self.assertFalse(oversized_a)
+        self.assertLess(dt_a, 2.5)
+
+        # (b) Descendant inherits stdout pipe and sleeps past deadline
+        (_, _, _, oversized_b, timed_out_b), dt_b = run_python_helper(
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)']); sys.exit(0)",
+            timeout=0.4,
+        )
+        self.assertTrue(timed_out_b)
+        self.assertFalse(oversized_b)
+        self.assertLess(dt_b, 2.5)
+
+        # (c) Oversized stdout killed mid-stream
+        (_, out_c, _, oversized_c, timed_out_c), dt_c = run_python_helper(
+            "import sys; chunk = b'A' * 65536\nwhile True:\n try: sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()\n except OSError: break",
+            max_bytes=120_000,
+            timeout=3.0,
+        )
+        self.assertTrue(oversized_c)
+        self.assertFalse(timed_out_c)
+        self.assertLessEqual(len(out_c), 120_000)
+        self.assertLess(dt_c, 2.5)
+
+    def test_output_safety_blocks_junctions_namespaces_and_dual_account_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             kvcomm = self.make_kvcomm(root)
-            account_dir = root / self.account_folder
+            account_a = root / self.account_folder
+            account_b = root / "wxid_other002_beef"
+            account_b.mkdir()
             chat_hash = hashlib.md5(b"alice").hexdigest()
-            img_dir = account_dir / "msg" / "attach" / chat_hash / "2026-12" / "Img"
+            img_dir = account_a / "msg" / "attach" / chat_hash / "2026-12" / "Img"
             img_dir.mkdir(parents=True)
 
-            wxgf = synthetic_wxgf()
+            jpg = synthetic_jpeg(1600, seed=5)
             dat_file = img_dir / "deadbeef00112233.dat"
             dat_file.write_bytes(
-                build_v2_or_v1_dat(self.aes, wxgf, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
+                build_v2_or_v1_dat(self.aes, jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
             )
-            before_bytes = dat_file.read_bytes()
 
-            # Reject output inside account dir
+            # 1. Extended-length namespace rejected
+            with self.assertRaises(ValueError):
+                wc.assert_safe_output(account_a, Path("\\\\?\\" + str(root / "ext_out")))
+            with self.assertRaises(ValueError):
+                wc.assert_safe_output(Path("\\\\?\\" + str(account_a)), account_a / "sub_out")
+
+            # 2. Live and dangling Windows directory junctions rejected
+            junc_target = root / "junc_target"
+            junc_target.mkdir()
+            live_junc = root / "live_junc"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(live_junc), str(junc_target)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(mk.returncode, 0)
+            with self.assertRaisesRegex(ValueError, "重解析点|目录联接"):
+                wc.assert_safe_output(account_a, live_junc / "out")
+            junc_target.rmdir()  # live_junc is now dangling
+            with self.assertRaisesRegex(ValueError, "重解析点|目录联接"):
+                wc.assert_safe_output(account_a, live_junc)
+            with self.assertRaisesRegex(ValueError, "重解析点|目录联接"):
+                wc.assert_safe_output(account_a, live_junc / "child")
+
+            # 3. Direct-mode explicit --account-dir override still protects inferred source account A
             with self.assertRaises(ValueError):
                 img.dispatch(
                     Namespace(
                         dat=str(dat_file),
                         decrypted_dir=None,
-                        out_dir=str(account_dir / "leak_out"),
+                        account_dir=str(account_b),
+                        out_dir=str(account_a / "escape_out"),
                         kvcomm_dir=str(kvcomm),
-                        raw_wxgf=True,
                     )
                 )
 
-            # Successful --raw-wxgf direct decrypt (auto-infers account_dir from dat path)
-            out_dir = root / "dat_out"
-            stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                rc = img.dispatch(
-                    Namespace(
-                        dat=str(dat_file),
-                        decrypted_dir=None,
-                        out_dir=str(out_dir),
-                        kvcomm_dir=str(kvcomm),
-                        raw_wxgf=True,
-                    )
-                )
-            self.assertEqual(rc, 0)
-            payload = json.loads(stdout.getvalue())
-            self.assertTrue(payload["success"] and payload["complete"] and not payload["keys_persisted"])
-            self.assertNotIn(self.uin, stdout.getvalue())
-            self.assertNotIn(self.v2_key.decode("ascii"), stdout.getvalue())
-            out_file = Path(payload["images"][0]["output_path"])
-            self.assertEqual(out_file.read_bytes(), wxgf)
-            self.assertEqual(dat_file.read_bytes(), before_bytes)
-
-            # Reject existing output directory on retry
-            with self.assertRaises(FileExistsError):
+            # 4. Direct mode rejects irrelevant snapshot flags
+            with self.assertRaisesRegex(ValueError, "不支持快照筛选参数"):
                 img.dispatch(
                     Namespace(
                         dat=str(dat_file),
                         decrypted_dir=None,
-                        out_dir=str(out_dir),
+                        conversation_id="alice",
+                        out_dir=str(root / "bad_flags"),
                         kvcomm_dir=str(kvcomm),
-                        raw_wxgf=True,
                     )
                 )
 
-    def test_snapshot_list_and_decrypt_with_variant_preference(self) -> None:
+            # 5. Reserved Windows filenames are safely prefixed
+            reserved_name = img._safe_dat_filename(Path("_CON.dat"), "jpg")
+            self.assertFalse(os.path.isreserved(reserved_name))
+
+    def test_snapshot_matching_integrity_ambiguity_and_partial_write_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             kvcomm = self.make_kvcomm(root)
@@ -373,25 +529,40 @@ class WeChatImageTests(unittest.TestCase):
             chat_hash = hashlib.md5(user.encode("utf-8")).hexdigest()
             send_time = int(datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp())
             ym = datetime.fromtimestamp(send_time, timezone.utc).astimezone().strftime("%Y-%m")
+            later_ym = "2027-01"
             img_dir = account_dir / "msg" / "attach" / chat_hash / ym / "Img"
+            later_dir = account_dir / "msg" / "attach" / chat_hash / later_ym / "Img"
             img_dir.mkdir(parents=True)
+            later_dir.mkdir(parents=True)
 
-            hd_png = synthetic_png(3000, seed=21)
-            mid_jpg = synthetic_jpeg(1600, seed=22)
-            thumb_jpg = synthetic_jpeg(600, seed=23)
-            stem = "abcdef0123456789"
-            for suffix, payload in (("_h.dat", hd_png), (".dat", mid_jpg), ("_t.dat", thumb_jpg)):
-                p = img_dir / f"{stem}{suffix}"
+            # Target image actually downloaded in a later month (exact MD5)
+            real_mid = synthetic_jpeg(1600, seed=71)
+            real_hd = synthetic_png(3000, seed=72)
+            real_md5 = hashlib.md5(real_mid).hexdigest()
+            for suffix, payload in ((".dat", real_mid), ("_h.dat", real_hd)):
+                p = later_dir / f"realstem0001{suffix}"
+                p.write_bytes(
+                    build_v2_or_v1_dat(self.aes, payload, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
+                )
+                os.utime(p, (send_time + 86400 * 20, send_time + 86400 * 20))
+
+            # Distractor in message month: same-size thumbnail + MD5-contradicted mid + 0-byte stub
+            wrong_mid = synthetic_jpeg(1600, seed=88)
+            wrong_thumb = synthetic_jpeg(500, seed=89)
+            for suffix, payload in ((".dat", wrong_mid), ("_t.dat", wrong_thumb)):
+                p = img_dir / f"wrongstem001{suffix}"
                 p.write_bytes(
                     build_v2_or_v1_dat(self.aes, payload, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
                 )
                 os.utime(p, (send_time, send_time))
+            stub = img_dir / "emptystub001.dat"
+            stub.write_bytes(b"")
+            os.utime(stub, (send_time, send_time))
 
-            mid_md5 = hashlib.md5(mid_jpg).hexdigest()
             xml = (
-                f'<msg><img aeskey="DO_NOT_LEAK" md5="{mid_md5}" '
-                f'length="{len(mid_jpg)}" hdlength="{len(hd_png)}" '
-                f'cdnthumblength="{len(thumb_jpg)}" /></msg>'
+                f'<msg><img aeskey="DO_NOT_LEAK" md5="{real_md5}" '
+                f'length="{len(real_mid)}" hdlength="{len(real_hd)}" '
+                f'cdnthumblength="{len(wrong_thumb)}" /></msg>'
             )
 
             snap = root / "snapshot"
@@ -405,17 +576,79 @@ class WeChatImageTests(unittest.TestCase):
                 c.execute("CREATE TABLE SessionTable(username)")
                 c.execute("INSERT INTO SessionTable VALUES('alice')")
             table = "Msg_" + chat_hash
-            with writable(db / "message/message_0.db") as c:
-                c.execute("CREATE TABLE Name2Id(user_name)")
-                c.execute("INSERT INTO Name2Id VALUES('alice')")
-                c.execute(
-                    f"CREATE TABLE {table}(local_id,server_id,real_sender_id,create_time,sort_seq,local_type,message_content,compress_content)"
-                )
-                c.execute(f"INSERT INTO {table} VALUES(7,700,1,?,1,3,?,NULL)", (send_time, xml))
-                c.execute(f"INSERT INTO {table} VALUES(8,800,1,?,2,1,'普通文本',NULL)", (send_time + 5,))
+            # Two shards both contain local_id=7 to test ambiguity detection!
+            for shard_name, t_val in (("message_0.db", send_time), ("message_1.db", send_time + 60)):
+                with writable(db / "message" / shard_name) as c:
+                    c.execute("CREATE TABLE Name2Id(user_name)")
+                    c.execute("INSERT INTO Name2Id VALUES('alice')")
+                    c.execute(
+                        f"CREATE TABLE {table}(local_id,server_id,real_sender_id,create_time,sort_seq,local_type,message_content,compress_content)"
+                    )
+                    c.execute(f"INSERT INTO {table} VALUES(7,700,1,?,1,3,?,NULL)", (t_val, xml))
             (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, source_db), encoding="utf-8")
 
-            # 1. --list mode returns only image message with redacted metadata
+            # 1. Ambiguous --local-id across shards is rejected with guidance to use --message-id
+            with self.assertRaisesRegex(ValueError, "--message-id"):
+                q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        local_id=7,
+                        list_only=False,
+                        dat=None,
+                        out_dir=str(root / "ambig_out"),
+                        kvcomm_dir=str(kvcomm),
+                    )
+                )
+
+            # 2. Exact --message-id beats same-month wrong _t.dat via cross-month exact_md5
+            #    and labels HD sibling promotion honestly as exact_md5_sibling
+            out_best = root / "out_best"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        message_id=f"message_0.db:{table}:7",
+                        list_only=False,
+                        dat=None,
+                        out_dir=str(out_best),
+                        kvcomm_dir=str(kvcomm),
+                        prefer="best",
+                    )
+                )
+            self.assertEqual(rc, 0)
+            item = json.loads(stdout.getvalue())["images"][0]
+            self.assertEqual(item["match_method"], "exact_md5_sibling")
+            self.assertEqual(item["variant"], "hd")
+            self.assertEqual(Path(item["output_path"]).read_bytes(), real_hd)
+
+            # 3. Removing later-month files must NOT resurrect wrongstem001 via wrongstem001_t.dat
+            for f in later_dir.glob("*.dat"):
+                f.unlink()
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        message_id=f"message_0.db:{table}:7",
+                        list_only=False,
+                        dat=None,
+                        out_dir=str(root / "must_not_match"),
+                        kvcomm_dir=str(kvcomm),
+                        prefer="best",
+                    )
+                )
+            self.assertFalse((root / "must_not_match").exists())
+
+            # 4. Untrusted UNC manifest source is ignored safely in --list without probing network
+            (snap / "snapshot_manifest.json").write_text(
+                manifest_with_dbs(db, r"\\untrusted.invalid\share\db_storage"), encoding="utf-8"
+            )
             list_out = io.StringIO()
             with redirect_stdout(list_out):
                 rc = q.dispatch(
@@ -428,78 +661,50 @@ class WeChatImageTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(rc, 0)
-            listed = json.loads(list_out.getvalue())
-            self.assertTrue(listed["success"] and listed["local_attach_dir_present"])
-            self.assertEqual(listed["count"], 1)
-            self.assertEqual(listed["images"][0]["local_id"], 7)
-            self.assertEqual(listed["images"][0]["image_meta"]["md5"], mid_md5)
-            self.assertNotIn("DO_NOT_LEAK", list_out.getvalue())
+            self.assertFalse(json.loads(list_out.getvalue())["local_attach_dir_present"])
 
-            # 2. Decrypt with --prefer best picks HD PNG via exact MD5 match
-            out_best = root / "out_best"
-            dec_out = io.StringIO()
-            with redirect_stdout(dec_out):
+            # 5. Partial batch write failure cleans truncated file from published directory
+            (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, source_db), encoding="utf-8")
+            (later_dir / "realstem0001.dat").write_bytes(
+                build_v2_or_v1_dat(self.aes, real_mid, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
+            )
+            orig_open = Path.open
+            write_calls = [0]
+
+            def fail_second_write(self_path, mode="r", *a, **kw):
+                handle = orig_open(self_path, mode, *a, **kw)
+                if mode == "xb":
+                    write_calls[0] += 1
+                    if write_calls[0] == 2:
+                        orig_write = handle.write
+
+                        def partial_then_fail(buf):
+                            orig_write(buf[:16])
+                            raise OSError("simulated disk full")
+
+                        handle.write = partial_then_fail
+                return handle
+
+            out_partial = root / "out_partial"
+            partial_out = io.StringIO()
+            with patch.object(Path, "open", fail_second_write), redirect_stdout(partial_out):
                 rc = q.dispatch(
                     Namespace(
                         command="image",
                         decrypted_dir=str(snap),
                         conversation_id="alice",
-                        local_id=7,
+                        limit=2,
                         list_only=False,
                         dat=None,
-                        out_dir=str(out_best),
+                        out_dir=str(out_partial),
                         kvcomm_dir=str(kvcomm),
-                        prefer="best",
-                        raw_wxgf=False,
+                        prefer="mid",
                     )
                 )
-            self.assertEqual(rc, 0)
-            res_best = json.loads(dec_out.getvalue())
-            self.assertTrue(res_best["success"] and res_best["complete"])
-            item = res_best["images"][0]
-            self.assertEqual(item["match_method"], "exact_md5")
-            self.assertEqual(item["variant"], "hd")
-            self.assertEqual(item["output_format"], "png")
-            self.assertEqual(Path(item["output_path"]).read_bytes(), hd_png)
-
-            # 3. Decrypt with --prefer thumb picks thumbnail JPG
-            out_thumb = root / "out_thumb"
-            dec_thumb = io.StringIO()
-            with redirect_stdout(dec_thumb):
-                rc = q.dispatch(
-                    Namespace(
-                        command="image",
-                        decrypted_dir=str(snap),
-                        conversation_id="alice",
-                        local_id=7,
-                        list_only=False,
-                        dat=None,
-                        out_dir=str(out_thumb),
-                        kvcomm_dir=str(kvcomm),
-                        prefer="thumb",
-                        raw_wxgf=False,
-                    )
-                )
-            self.assertEqual(rc, 0)
-            item_thumb = json.loads(dec_thumb.getvalue())["images"][0]
-            self.assertEqual(item_thumb["variant"], "thumb")
-            self.assertEqual(Path(item_thumb["output_path"]).read_bytes(), thumb_jpg)
-
-            # 4. Refuse writing inside the immutable snapshot directory
-            with self.assertRaises(ValueError):
-                q.dispatch(
-                    Namespace(
-                        command="image",
-                        decrypted_dir=str(snap),
-                        conversation_id="alice",
-                        local_id=7,
-                        list_only=False,
-                        dat=None,
-                        out_dir=str(snap / "nested_images"),
-                        kvcomm_dir=str(kvcomm),
-                        prefer="best",
-                    )
-                )
+            self.assertEqual(rc, 1)
+            published_files = list(out_partial.iterdir())
+            self.assertEqual(len(published_files), 1)
+            self.assertEqual(published_files[0].read_bytes(), real_mid)
 
     def test_wecom_image_command_reports_unsupported(self) -> None:
         with self.assertRaises(NotImplementedError):

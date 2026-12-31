@@ -805,29 +805,95 @@ def sqlite_quick_check(path: Path) -> str:
         connection.close()
 
 
+def _is_unsupported_output_namespace(path: Path) -> bool:
+    raw = str(path)
+    return raw.startswith("\\\\") or raw.startswith("//")
+
+
+def _canonical_local_path(path: Path) -> Path:
+    raw = str(path)
+    if raw.startswith("\\\\?\\") and not raw.upper().startswith("\\\\?\\UNC\\"):
+        return Path(raw[4:])
+    return path
+
+
+def _is_reparse_path(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return False
+    return (
+        path.is_symlink()
+        or (hasattr(path, "is_junction") and path.is_junction())
+        or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    )
+
+
 def _has_reparse_component(path: Path) -> bool:
-    current = path.absolute()
-    while True:
-        if current.exists():
-            attributes = getattr(current.stat(), "st_file_attributes", 0)
-            if current.is_symlink() or attributes & 0x400:
-                return True
-        if current.parent == current:
-            return False
-        current = current.parent
+    """Inspect every component along ``path`` without following links/junctions."""
+    abs_path = _canonical_local_path(path).absolute()
+    parts = abs_path.parts
+    if not parts:
+        return False
+    current = Path(parts[0])
+    if _is_reparse_path(current):
+        return True
+    for part in parts[1:]:
+        current = current / part
+        if part in (".", ".."):
+            continue
+        if _is_reparse_path(current):
+            return True
+    return False
+
+
+def _same_existing_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def assert_safe_output(db_dir: Path, out_dir: Path) -> None:
-    source = db_dir.resolve()
-    output = out_dir.resolve(strict=False)
+    if _is_unsupported_output_namespace(out_dir):
+        raise ValueError(
+            "输出路径不支持 Windows 扩展命名空间、设备路径或网络共享路径"
+        )
+    if _has_reparse_component(out_dir):
+        raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
+    source = _canonical_local_path(db_dir).resolve()
+    normalized_out = Path(os.path.normpath(str(out_dir.absolute())))
+    output = normalized_out.resolve(strict=False)
     if source == output or source in output.parents or output in source.parents:
         raise ValueError(
             "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
         )
-    if out_dir.exists():
+    # Also verify existing filesystem identity (handles drive/namespace aliases).
+    cursor = normalized_out
+    while True:
+        if cursor.exists() and _same_existing_path(cursor, source):
+            raise ValueError(
+                "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
+            )
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    src_cursor = source
+    while True:
+        if normalized_out.exists() and _same_existing_path(normalized_out, src_cursor):
+            raise ValueError(
+                "输出目录必须与源目录树分离，且不能是源目录的祖先目录"
+            )
+        if src_cursor.parent == src_cursor:
+            break
+        src_cursor = src_cursor.parent
+    try:
+        os.lstat(normalized_out)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    if exists or out_dir.exists():
         raise FileExistsError(f"输出路径已存在；请选择一个全新目录：{out_dir}")
-    if _has_reparse_component(out_dir.parent):
-        raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
 
 
 def collect_nonempty_wals(

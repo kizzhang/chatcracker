@@ -19,9 +19,12 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 import wechat_backend as backend
@@ -34,7 +37,12 @@ DAT_V1_KEY = b"cfcd208495d565ef"
 
 MAX_DAT_BYTES = 128 * 1024 * 1024
 MAX_OUTPUT_IMAGE_BYTES = 128 * 1024 * 1024
+MAX_FFMPEG_STDERR_BYTES = 16 * 1024
+FFMPEG_TIMEOUT_SECONDS = 30.0
+MAX_WXGF_VPS_MARKERS = 64
+MAX_WXGF_SEGMENTS = 8
 MAX_IMAGE_XML_CHARS = 500_000
+MAX_XML_INT_DIGITS = 18
 TIMESTAMP_FALLBACK_WINDOW_SECONDS = 900
 
 _XML_INT_FIELDS = (
@@ -50,6 +58,28 @@ _XML_INT_FIELDS = (
     ("hd_height", "cdnhdheight"),
 )
 _XML_FALLBACK_KEYS = ("md5",) + tuple(src for _, src in _XML_INT_FIELDS)
+
+_JOB_API_READY = False
+
+
+def _ensure_job_api() -> None:
+    global _JOB_API_READY
+    if _JOB_API_READY or os.name != "nt":
+        return
+    wc.kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wc.wt.LPCWSTR]
+    wc.kernel32.CreateJobObjectW.restype = wc.wt.HANDLE
+    wc.kernel32.AssignProcessToJobObject.argtypes = [wc.wt.HANDLE, wc.wt.HANDLE]
+    wc.kernel32.AssignProcessToJobObject.restype = wc.wt.BOOL
+    wc.kernel32.TerminateJobObject.argtypes = [wc.wt.HANDLE, wc.wt.UINT]
+    wc.kernel32.TerminateJobObject.restype = wc.wt.BOOL
+    _JOB_API_READY = True
+
+
+def _xor_bytes(data: bytes, xor_b: int) -> bytes:
+    if not data or xor_b == 0:
+        return data
+    table = bytes(i ^ xor_b for i in range(256))
+    return data.translate(table)
 
 
 class WindowsAesEcb:
@@ -179,12 +209,53 @@ def detect_image_format(data: bytes) -> str | None:
     return None
 
 
+def validate_image_container(data: bytes, fmt: str) -> bool:
+    """Perform bounded structural integrity checks on a decoded image payload."""
+    if fmt == "png":
+        return (
+            len(data) >= 33
+            and data.startswith(b"\x89PNG\r\n\x1a\n")
+            and data[12:16] == b"IHDR"
+            and data.rfind(b"IEND\xaeB`\x82", max(0, len(data) - 32)) >= 0
+        )
+    if fmt == "jpg":
+        return (
+            len(data) >= 6
+            and data.startswith(b"\xff\xd8\xff")
+            and data[3] >= 0xC0
+            and data.rfind(b"\xff\xd9", max(0, len(data) - 64)) >= 0
+        )
+    if fmt == "gif":
+        return (
+            len(data) >= 14
+            and data.startswith((b"GIF87a", b"GIF89a"))
+            and data.rstrip(b"\x00").endswith(b"\x3b")
+        )
+    if fmt == "webp":
+        if len(data) < 20 or not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
+            return False
+        riff_size = struct.unpack_from("<I", data, 4)[0]
+        return riff_size >= 12 and 8 + riff_size <= len(data) + 1
+    if fmt == "bmp":
+        if len(data) < 26 or not data.startswith(b"BM") or data[6:10] != b"\x00\x00\x00\x00":
+            return False
+        bf_size, _, bf_off = struct.unpack_from("<III", data, 2)
+        return 26 <= bf_size <= len(data) and 14 <= bf_off < len(data)
+    if fmt == "wxgf":
+        return (
+            len(data) >= 16
+            and data.startswith(b"wxgf")
+            and (b"\x00\x00\x00\x01\x40\x01" in data or b"\x00\x00\x00\x01\x42\x01" in data)
+        )
+    return False
+
+
 def extract_image_meta(raw_text: str) -> dict[str, object] | None:
     """Extract allowlisted non-sensitive image metadata from message XML."""
-    if not raw_text or "<img" not in raw_text:
+    if not raw_text or len(raw_text) > MAX_IMAGE_XML_CHARS or "<img" not in raw_text:
         return None
     body = queries.redact(raw_text)
-    if ":\n" in body:
+    if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
         if head.strip() and "<" in tail:
             body = tail
@@ -215,11 +286,42 @@ def extract_image_meta(raw_text: str) -> dict[str, object] | None:
         meta["md5"] = md5_val
     for dst, src in _XML_INT_FIELDS:
         raw_num = (attrs.get(src) or "").strip()
-        if raw_num.isdigit():
+        if raw_num.isascii() and raw_num.isdigit() and len(raw_num) <= MAX_XML_INT_DIGITS:
             parsed = int(raw_num)
             if parsed > 0:
                 meta[dst] = parsed
     return meta or None
+
+
+def resolve_ffmpeg() -> str | None:
+    """Locate ``ffmpeg.exe`` strictly from absolute local ``PATH`` directories.
+
+    Unlike ``shutil.which`` on Windows, never searches the current working
+    directory or relative/network ``PATH`` entries.
+    """
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+    seen: set[str] = set()
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", ".."):
+            continue
+        if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+            continue
+        if not os.path.isabs(cleaned):
+            continue
+        norm_key = os.path.normcase(cleaned)
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        candidate = Path(cleaned) / "ffmpeg.exe"
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
 
 
 def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
@@ -264,6 +366,30 @@ def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
     return candidates
 
 
+def _extract_kvcomm_uins(kvcomm_dir: Path | None = None) -> list[str]:
+    uins: list[str] = []
+    seen_uins: set[str] = set()
+    for stat_file in kvcomm_stat_files(kvcomm_dir):
+        match = re.match(r"key_(\d+)[_.]", stat_file.name)
+        if match and match.group(1) not in seen_uins:
+            seen_uins.add(match.group(1))
+            uins.append(match.group(1))
+    return uins
+
+
+def _is_safe_local_dir(path: Path) -> bool:
+    if wc._is_unsupported_output_namespace(path):
+        return False
+    if not os.path.isabs(str(path)):
+        return False
+    if wc._has_reparse_component(path):
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _normalize_account_dir(path: Path) -> Path:
     resolved = path.resolve()
     if resolved.name.casefold() == "db_storage" and (resolved.parent / "msg").is_dir():
@@ -272,6 +398,7 @@ def _normalize_account_dir(path: Path) -> Path:
 
 
 def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
+    """Safely infer local source account dir from manifest without network access."""
     manifest_path = decrypted_dir / "snapshot_manifest.json"
     if not manifest_path.is_file():
         return None
@@ -282,8 +409,11 @@ def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
     source = manifest.get("source")
     if not isinstance(source, str) or not source:
         return None
-    candidate = _normalize_account_dir(Path(source))
-    return candidate if candidate.is_dir() else None
+    raw_path = Path(source)
+    if not _is_safe_local_dir(raw_path):
+        return None
+    candidate = _normalize_account_dir(raw_path)
+    return candidate if _is_safe_local_dir(candidate) else None
 
 
 def _infer_account_dir_from_dat(dat_path: Path) -> Path | None:
@@ -297,7 +427,7 @@ def _infer_account_dir_from_dat(dat_path: Path) -> Path | None:
 def wxid_candidates(account_dir: Path | None, explicit_wxid: str | None = None) -> list[str]:
     """Build ordered wxid candidates for in-memory V2 image key derivation."""
     result: list[str] = []
-    if explicit_wxid:
+    if explicit_wxid and explicit_wxid.strip():
         result.append(explicit_wxid.strip())
     if account_dir is not None:
         norm = _normalize_account_dir(account_dir)
@@ -323,14 +453,7 @@ def derive_v2_key_in_memory(
     Never logs, returns to callers outside decryption, or includes key/UIN
     material in exceptions.
     """
-    uins: list[str] = []
-    seen_uins: set[str] = set()
-    for stat_file in kvcomm_stat_files(kvcomm_dir):
-        match = re.match(r"key_(\d+)_", stat_file.name)
-        if match and match.group(1) not in seen_uins:
-            seen_uins.add(match.group(1))
-            uins.append(match.group(1))
-
+    uins = _extract_kvcomm_uins(kvcomm_dir)
     wx_list = wxid_candidates(account_dir, explicit_wxid)
     for uin in uins:
         for wx in wx_list:
@@ -350,7 +473,7 @@ def derive_v2_key_in_memory(
 
     raise RuntimeError(
         "无法从本地 kvcomm 统计文件离线派生个人微信 4.x V2 图片密钥；"
-        "请确认当前 Windows 用户已登录过该微信账号，或显式提供 --account-dir / --kvcomm-dir。"
+        "请确认当前 Windows 用户已登录过该微信账号，或显式提供 --account-dir / --kvcomm-dir / --wxid。"
     )
 
 
@@ -373,45 +496,59 @@ def infer_xor_tail_byte(
     if img_fmt == "png" and len(xor_tail) >= 8:
         if (
             default_xor is not None
-            and bytes(v ^ default_xor for v in xor_tail[-8:]) == b"IEND\xaeB`\x82"
+            and _xor_bytes(xor_tail[-8:], default_xor) == b"IEND\xaeB`\x82"
         ):
             return default_xor
         inferred = xor_tail[-1] ^ 0x82
-        if bytes(v ^ inferred for v in xor_tail[-8:]) == b"IEND\xaeB`\x82":
+        if _xor_bytes(xor_tail[-8:], inferred) == b"IEND\xaeB`\x82":
             return inferred
     if img_fmt == "gif" and len(xor_tail) >= 1:
         if default_xor is not None and (xor_tail[-1] ^ default_xor) == 0x3B:
             return default_xor
-        if default_xor is None:
-            return xor_tail[-1] ^ 0x3B
+        return xor_tail[-1] ^ 0x3B
     if default_xor is not None:
         return default_xor
     raise RuntimeError("无法推断图片尾部 XOR 参数")
 
 
 def extract_wxgf_hevc_segments(wxgf_bytes: bytes) -> list[bytes]:
-    """Extract candidate HEVC Annex-B streams from a ``wxgf`` container.
+    """Extract bounded candidate HEVC Annex-B streams from a ``wxgf`` container.
 
     Dual-stream ``wxgf`` files (e.g. PNGs with alpha) place a tiny alpha plane
-    before the main RGB plane; ordering segments by byte length descending ensures
-    the primary RGB image is decoded first.
+    before a larger RGB plane; keeping only the top ``MAX_WXGF_SEGMENTS`` spans
+    ordered by length descending heuristically prioritizes the primary stream
+    while preventing memory amplification on crafted inputs.
     """
-    vps_offsets: list[int] = []
+    top_spans: list[tuple[int, int, int]] = []
+    prev_off: int | None = None
+    markers = 0
     pos = 0
     while True:
         idx = wxgf_bytes.find(b"\x00\x00\x00\x01\x40\x01", pos)
         if idx < 0:
             break
-        vps_offsets.append(idx)
+        markers += 1
+        if markers > MAX_WXGF_VPS_MARKERS:
+            raise RuntimeError(
+                f"WXGF 容器包含过多 HEVC 分段标记（超过 {MAX_WXGF_VPS_MARKERS} 个），拒绝解析"
+            )
+        if prev_off is not None:
+            span = (idx - prev_off, prev_off, idx)
+            if len(top_spans) < MAX_WXGF_SEGMENTS:
+                heapq.heappush(top_spans, span)
+            elif span[0] > top_spans[0][0]:
+                heapq.heapreplace(top_spans, span)
+        prev_off = idx
         pos = idx + 6
 
-    if vps_offsets:
-        segments = [
-            wxgf_bytes[off : (vps_offsets[i + 1] if i + 1 < len(vps_offsets) else len(wxgf_bytes))]
-            for i, off in enumerate(vps_offsets)
-        ]
-        segments.sort(key=len, reverse=True)
-        return segments
+    if prev_off is not None:
+        final_span = (len(wxgf_bytes) - prev_off, prev_off, len(wxgf_bytes))
+        if len(top_spans) < MAX_WXGF_SEGMENTS:
+            heapq.heappush(top_spans, final_span)
+        elif final_span[0] > top_spans[0][0]:
+            heapq.heapreplace(top_spans, final_span)
+        top_spans.sort(key=lambda item: item[0], reverse=True)
+        return [wxgf_bytes[start:end] for _, start, end in top_spans]
 
     sps = wxgf_bytes.find(b"\x00\x00\x00\x01\x42\x01")
     if sps >= 0:
@@ -419,9 +556,185 @@ def extract_wxgf_hevc_segments(wxgf_bytes: bytes) -> list[bytes]:
     return []
 
 
+def _attach_process_job(proc: subprocess.Popen) -> int | None:
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if proc_handle is None:
+        return None
+    try:
+        raw_handle = int(proc_handle)
+    except (TypeError, ValueError):
+        return None
+    _ensure_job_api()
+    job = wc.kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    if not wc.kernel32.AssignProcessToJobObject(job, raw_handle):
+        wc.kernel32.CloseHandle(job)
+        return None
+    return int(job)
+
+
+def _kill_process_tree(proc: subprocess.Popen, job: int | None) -> None:
+    if job:
+        try:
+            wc.kernel32.TerminateJobObject(job, 1)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_ffmpeg_bounded(
+    ffmpeg: str,
+    hevc_stream: bytes,
+    *,
+    max_output_bytes: int = MAX_OUTPUT_IMAGE_BYTES,
+    timeout: float = FFMPEG_TIMEOUT_SECONDS,
+) -> tuple[int | None, bytes, bytes, bool, bool]:
+    """Run ``ffmpeg`` with streaming stdout cap, process-tree kill, and unified deadline."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    deadline = time.monotonic() + max(0.05, timeout)
+    proc = subprocess.Popen(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+            "-vframes",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    job = _attach_process_job(proc)
+
+    timed_out = False
+    oversized = False
+    stderr_chunks: list[bytes] = []
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        _kill_process_tree(proc, job)
+
+    def _write_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            view = memoryview(hevc_stream)
+            for offset in range(0, len(view), 65536):
+                proc.stdin.write(view[offset : offset + 65536])
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _read_stderr() -> None:
+        assert proc.stderr is not None
+        captured = 0
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if captured < MAX_FFMPEG_STDERR_BYTES:
+                    keep = chunk[: MAX_FFMPEG_STDERR_BYTES - captured]
+                    stderr_chunks.append(keep)
+                    captured += len(keep)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    timer = threading.Timer(max(0.05, deadline - time.monotonic()), _on_timeout)
+    timer.daemon = True
+    writer = threading.Thread(target=_write_stdin, daemon=True)
+    err_reader = threading.Thread(target=_read_stderr, daemon=True)
+    stdout_chunks: list[bytes] = []
+    stdout_total = 0
+    aborted = False
+
+    timer.start()
+    writer.start()
+    err_reader.start()
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            if stdout_total + len(chunk) > max_output_bytes:
+                oversized = True
+                aborted = True
+                _kill_process_tree(proc, job)
+                break
+            stdout_chunks.append(chunk)
+            stdout_total += len(chunk)
+
+        if not aborted and not timed_out:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                aborted = True
+                _kill_process_tree(proc, job)
+    except BaseException:
+        aborted = True
+        _kill_process_tree(proc, job)
+        raise
+    finally:
+        timer.cancel()
+        if aborted or timed_out:
+            _kill_process_tree(proc, job)
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc, job)
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        if job:
+            try:
+                wc.kernel32.CloseHandle(job)
+            except OSError:
+                pass
+        writer.join(timeout=1)
+        err_reader.join(timeout=1)
+
+    return proc.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks), oversized, timed_out
+
+
 def convert_wxgf_to_png(wxgf_bytes: bytes) -> bytes:
     """Transcode a WeChat ``wxgf`` (HEVC) payload to PNG via ``ffmpeg``."""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_ffmpeg()
     if not ffmpeg:
         raise RuntimeError(
             "解码微信 WXGF（HEVC）图片需要 ffmpeg，但当前 PATH 中未找到；"
@@ -431,78 +744,92 @@ def convert_wxgf_to_png(wxgf_bytes: bytes) -> bytes:
     if not segments:
         raise RuntimeError("WXGF 容器中未找到有效的 HEVC 帧")
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    overall_deadline = time.monotonic() + FFMPEG_TIMEOUT_SECONDS
     last_error = ""
     for hevc_stream in segments:
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-f",
-                "hevc",
-                "-i",
-                "pipe:0",
-                "-vframes",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ],
-            input=hevc_stream,
-            capture_output=True,
-            timeout=30,
-            creationflags=creationflags,
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 0:
+            last_error = f"ffmpeg 转码超时（超过 {int(FFMPEG_TIMEOUT_SECONDS)} 秒）"
+            break
+        rc, stdout, stderr, oversized, timed_out = _run_ffmpeg_bounded(
+            ffmpeg, hevc_stream, timeout=remaining
         )
-        if (
-            proc.returncode == 0
-            and proc.stdout.startswith(b"\x89PNG\r\n\x1a\n")
-            and len(proc.stdout) <= MAX_OUTPUT_IMAGE_BYTES
-        ):
-            return proc.stdout
-        last_error = proc.stderr.decode("utf-8", errors="replace").strip()
+        if timed_out:
+            last_error = f"ffmpeg 转码超时（超过 {int(FFMPEG_TIMEOUT_SECONDS)} 秒）"
+            continue
+        if oversized:
+            last_error = f"ffmpeg 输出超过上限（{MAX_OUTPUT_IMAGE_BYTES} 字节）"
+            continue
+        if rc == 0 and validate_image_container(stdout, "png"):
+            return stdout
+        last_error = stderr.decode("utf-8", errors="replace").strip()
 
     raise RuntimeError(f"WXGF（HEVC）转码 PNG 失败：{last_error or '解码输出无效'}")
 
 
-def peek_dat_payload_size(dat_path: Path) -> int | None:
-    """O(1) header inspection returning expected decrypted image payload size."""
+def peek_dat_payload_sizes(dat_path: Path) -> set[int]:
+    """O(1) header inspection returning candidate decrypted payload sizes."""
     try:
         file_size = dat_path.stat().st_size
         with dat_path.open("rb") as stream:
             hdr = stream.read(15)
     except OSError:
-        return None
+        return set()
     if len(hdr) >= 15 and hdr[:6] in (DAT_V1_MAGIC, DAT_V2_MAGIC):
         _, aes_size, xor_size = struct.unpack_from("<6sII", hdr, 0)
-        aes_enc = ((aes_size // 16) + 1) * 16 if aes_size > 0 else 0
-        if 15 + aes_enc + xor_size <= file_size:
-            raw_mid = file_size - 15 - aes_enc - xor_size
-            return aes_size + raw_mid + xor_size
-        aes_enc_alt = ((aes_size + 15) // 16) * 16 if aes_size > 0 else 0
-        if 15 + aes_enc_alt + xor_size <= file_size:
-            raw_mid = file_size - 15 - aes_enc_alt - xor_size
-            return aes_size + raw_mid + xor_size
-    return file_size
+        sizes: set[int] = set()
+        if aes_size == 0:
+            if 15 + xor_size <= file_size:
+                sizes.add(file_size - 15)
+        else:
+            padded = ((aes_size // 16) + 1) * 16
+            if 15 + padded + xor_size <= file_size:
+                raw_mid = file_size - 15 - padded - xor_size
+                sizes.add(aes_size + raw_mid + xor_size)
+            if aes_size % 16 == 0 and 15 + aes_size + xor_size <= file_size:
+                raw_mid = file_size - 15 - aes_size - xor_size
+                sizes.add(aes_size + raw_mid + xor_size)
+        if sizes:
+            return sizes
+    return {file_size}
+
+
+def peek_dat_payload_size(dat_path: Path) -> int | None:
+    """Backward-compatible single-size peek helper (prefers padded V1/V2 size)."""
+    sizes = peek_dat_payload_sizes(dat_path)
+    return min(sizes) if sizes else None
+
+
+def _infer_xor_from_magic(data: bytes, default_xor: int | None = None, *, allow_wxgf: bool = False) -> tuple[int, str] | None:
+    head = data[:16]
+    if default_xor is not None:
+        decoded_head = _xor_bytes(head, default_xor)
+        fmt = detect_image_format(decoded_head)
+        if fmt is not None and (allow_wxgf or fmt != "wxgf"):
+            return default_xor, fmt
+    first_candidates = (0xFF, 0x89, 0x47, 0x52, 0x42, 0x77) if allow_wxgf else (0xFF, 0x89, 0x47, 0x52, 0x42)
+    tried: set[int] = set()
+    if default_xor is not None:
+        tried.add(default_xor)
+    for expected_b0 in first_candidates:
+        key_byte = head[0] ^ expected_b0
+        if key_byte in tried:
+            continue
+        tried.add(key_byte)
+        decoded_head = _xor_bytes(head, key_byte)
+        fmt = detect_image_format(decoded_head)
+        if fmt is not None and (allow_wxgf or fmt != "wxgf"):
+            return key_byte, fmt
+    return None
 
 
 def _decrypt_legacy_xor(dat: bytes) -> tuple[bytes, str] | None:
     """Attempt legacy WeChat 3.x single-byte XOR decryption with strict magic check."""
-    first_candidates = (0xFF, 0x89, 0x47, 0x52, 0x42)  # jpg, png, gif, webp, bmp
-    tried: set[int] = set()
-    head_sample = dat[:16]
-    for expected_b0 in first_candidates:
-        key_byte = head_sample[0] ^ expected_b0
-        if key_byte in tried:
-            continue
-        tried.add(key_byte)
-        decoded_head = bytes(v ^ key_byte for v in head_sample)
-        fmt = detect_image_format(decoded_head)
-        if fmt is not None:
-            return bytes(v ^ key_byte for v in dat), fmt
-    return None
+    found = _infer_xor_from_magic(dat, allow_wxgf=False)
+    if found is None:
+        return None
+    key_byte, fmt = found
+    return _xor_bytes(dat, key_byte), fmt
 
 
 def decrypt_dat_bytes(
@@ -529,54 +856,93 @@ def decrypt_dat_bytes(
         is_v2 = dat.startswith(DAT_V2_MAGIC)
         enc_mode = "v2" if is_v2 else "v1"
         _, aes_size, xor_size = struct.unpack_from("<6sII", dat, 0)
-        aes_enc = ((aes_size // 16) + 1) * 16 if aes_size > 0 else 0
-        if 15 + aes_enc + xor_size > len(dat):
-            aes_enc = ((aes_size + 15) // 16) * 16 if aes_size > 0 else 0
-        if 15 + aes_enc + xor_size > len(dat):
-            raise ValueError("V1/V2 .dat 头部长度与文件大小不匹配")
 
         default_xor: int | None = None
-        if aes_enc > 0:
-            aes_ct = dat[15 : 15 + aes_enc]
-            expected_pad = aes_enc - aes_size if aes_enc > aes_size else 0
+        if aes_size > 0:
+            aligned_enc = ((aes_size + 15) // 16) * 16
+            padded_enc = ((aes_size // 16) + 1) * 16
+            if aes_size % 16 != 0:
+                if 15 + padded_enc + xor_size > len(dat):
+                    raise ValueError("V1/V2 .dat 头部长度与文件大小不匹配")
+                min_aes_enc = padded_enc
+                mandatory_pad = padded_enc - aes_size
+            else:
+                if 15 + aligned_enc + xor_size > len(dat):
+                    raise ValueError("V1/V2 .dat 头部长度与文件大小不匹配")
+                min_aes_enc = aligned_enc
+                mandatory_pad = 0
+
+            first_ct16 = dat[15:31]
             if is_v2:
                 key_pair = v2_key_box[0]
                 if key_pair is not None:
-                    if detect_image_format(aes.decrypt(key_pair[0], aes_ct[:16])) is None:
+                    if detect_image_format(aes.decrypt(key_pair[0], first_ct16)) is None:
                         key_pair = None
                 if key_pair is None:
                     key_pair = derive_v2_key_in_memory(
                         aes,
-                        aes_ct[:16],
+                        first_ct16,
                         account_dir=account_dir,
                         explicit_wxid=explicit_wxid,
                         kvcomm_dir=kvcomm_dir,
-                        last_ct16=aes_ct[-16:] if expected_pad else None,
-                        expected_pad=expected_pad,
+                        last_ct16=dat[15 + padded_enc - 16 : 15 + padded_enc] if mandatory_pad else None,
+                        expected_pad=mandatory_pad,
                     )
                     v2_key_box[0] = key_pair
                 key16, default_xor = key_pair
             else:
                 key16 = DAT_V1_KEY
 
-            aes_pt = aes.decrypt(key16, aes_ct)
-            if len(aes_pt) > aes_size:
-                pad_len = len(aes_pt) - aes_size
+            if aes_size % 16 != 0:
+                aes_enc = padded_enc
+            elif (
+                15 + padded_enc + xor_size <= len(dat)
+                and aes.decrypt(key16, dat[15 + aes_size : 15 + aes_size + 16]) == b"\x10" * 16
+            ):
+                aes_enc = padded_enc
+            else:
+                aes_enc = min_aes_enc
+
+            aes_pt = aes.decrypt(key16, dat[15 : 15 + aes_enc])
+            if aes_enc > aes_size:
+                pad_len = aes_enc - aes_size
                 if 1 <= pad_len <= 16 and aes_pt[-pad_len:] == bytes([pad_len]) * pad_len:
                     aes_pt = aes_pt[:-pad_len]
                 else:
                     aes_pt = aes_pt[:aes_size]
         else:
+            if 15 + xor_size > len(dat):
+                raise ValueError("V1/V2 .dat 头部长度与文件大小不匹配")
+            aes_enc = 0
             aes_pt = b""
             if is_v2 and v2_key_box[0] is not None:
                 default_xor = v2_key_box[0][1]
 
         raw_mid = dat[15 + aes_enc : len(dat) - xor_size] if xor_size > 0 else dat[15 + aes_enc :]
         xor_ct = dat[len(dat) - xor_size :] if xor_size > 0 else b""
-        head_fmt = detect_image_format((aes_pt + raw_mid[:16])[:16])
+        head_sample = (aes_pt + raw_mid[:16])[:16]
+        head_fmt = detect_image_format(head_sample) if head_sample else None
+
         if xor_ct:
-            xor_b = infer_xor_tail_byte(head_fmt, xor_ct, default_xor)
-            xor_pt = bytes(v ^ xor_b for v in xor_ct)
+            if not head_sample:
+                # Full-payload XOR (aes_size == 0 and empty raw_mid)
+                found = _infer_xor_from_magic(xor_ct, default_xor=default_xor, allow_wxgf=True)
+                if found is None:
+                    raise RuntimeError("无法推断图片尾部 XOR 参数")
+                xor_b = found[0]
+            else:
+                try:
+                    xor_b = infer_xor_tail_byte(head_fmt, xor_ct, default_xor)
+                except RuntimeError:
+                    if is_v2 and default_xor is None:
+                        uins = _extract_kvcomm_uins(kvcomm_dir)
+                        if len(uins) == 1:
+                            xor_b = int(uins[0]) & 0xFF
+                        else:
+                            raise
+                    else:
+                        raise
+            xor_pt = _xor_bytes(xor_ct, xor_b)
         else:
             xor_pt = b""
 
@@ -590,6 +956,9 @@ def decrypt_dat_bytes(
             raise RuntimeError("无法识别的 .dat 图片加密格式")
         raw_bytes, plain_fmt = legacy
         enc_mode = "legacy_xor"
+
+    if not validate_image_container(raw_bytes, plain_fmt):
+        raise RuntimeError(f"图片数据不完整或结构损坏（识别为 {plain_fmt}）")
 
     orig_md5 = hashlib.md5(raw_bytes).hexdigest()
     orig_size = len(raw_bytes)
@@ -619,13 +988,19 @@ def decrypt_dat_file(
     kvcomm_dir: Path | None = None,
     transcode_wxgf: bool = True,
 ) -> dict[str, object]:
-    size = dat_path.stat().st_size
-    if size < 16:
-        raise ValueError(f"图片文件过小：{dat_path.name}")
-    if size > MAX_DAT_BYTES:
+    with dat_path.open("rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"不是普通图片文件：{dat_path.name}")
+        if st.st_size > MAX_DAT_BYTES:
+            raise ValueError(f"图片文件超过上限（{MAX_DAT_BYTES} 字节）：{dat_path.name}")
+        raw = stream.read(MAX_DAT_BYTES + 1)
+    if len(raw) > MAX_DAT_BYTES:
         raise ValueError(f"图片文件超过上限（{MAX_DAT_BYTES} 字节）：{dat_path.name}")
+    if len(raw) < 16:
+        raise ValueError(f"图片文件过小：{dat_path.name}")
     return decrypt_dat_bytes(
-        dat_path.read_bytes(),
+        raw,
         aes,
         v2_key_box,
         account_dir=account_dir,
@@ -636,12 +1011,10 @@ def decrypt_dat_file(
 
 
 def _assert_safe_image_out_dir(protected_roots: list[Path], out_dir: Path) -> None:
+    if not protected_roots:
+        raise ValueError("缺少受保护的源目录上下文")
     for root in protected_roots:
         wc.assert_safe_output(root, out_dir)
-    if out_dir.is_symlink() or wc._has_reparse_component(out_dir):
-        raise ValueError("输出路径不得经过符号链接、目录联接或重解析点")
-    if out_dir.exists():
-        raise FileExistsError(f"输出路径已存在；请选择一个全新目录：{out_dir}")
 
 
 def _month_candidates(send_time: int) -> list[str]:
@@ -678,7 +1051,20 @@ def _dat_variant_rank(name: str, prefer: str) -> tuple[int, str]:
 
 
 def _dat_stem(name: str) -> str:
-    return re.sub(r"(_[a-z])?\.dat$", "", name, flags=re.IGNORECASE)
+    return re.sub(r"(_[htbc])?\.dat$", "", name, flags=re.IGNORECASE)
+
+
+def _is_usable_dat_file(path: Path, allowed_root: Path) -> bool:
+    if wc._is_reparse_path(path):
+        return False
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 16:
+            return False
+        resolved = path.resolve()
+        return allowed_root in resolved.parents
+    except OSError:
+        return False
 
 
 def _collect_conversation_images(
@@ -795,30 +1181,31 @@ def _collect_conversation_images(
 
 
 def _gather_dat_files(chat_attach_dir: Path, months: list[str], all_months: bool = False) -> list[Path]:
+    if not _is_safe_local_dir(chat_attach_dir):
+        return []
+    resolved_root = chat_attach_dir.resolve()
     files: list[Path] = []
     if all_months:
-        if not chat_attach_dir.is_dir():
-            return []
         try:
             subdirs = sorted(chat_attach_dir.iterdir())
         except OSError:
             return []
-        for ym_dir in subdirs:
-            img_dir = ym_dir / "Img"
-            if img_dir.is_dir():
-                try:
-                    files.extend(p for p in img_dir.glob("*.dat") if p.is_file())
-                except OSError:
-                    continue
-        return files
+        ym_dirs = [d for d in subdirs if not wc._is_reparse_path(d) and d.is_dir()]
+    else:
+        ym_dirs = [chat_attach_dir / ym for ym in months]
 
-    for ym in months:
-        img_dir = chat_attach_dir / ym / "Img"
-        if img_dir.is_dir():
-            try:
-                files.extend(p for p in img_dir.glob("*.dat") if p.is_file())
-            except OSError:
-                continue
+    for ym_dir in ym_dirs:
+        if wc._is_reparse_path(ym_dir):
+            continue
+        img_dir = ym_dir / "Img"
+        if wc._is_reparse_path(img_dir) or not img_dir.is_dir():
+            continue
+        try:
+            for item in img_dir.glob("*.dat"):
+                if _is_usable_dat_file(item, resolved_root):
+                    files.append(item)
+        except OSError:
+            continue
     return files
 
 
@@ -842,18 +1229,23 @@ def _locate_and_decrypt_message(
     month_files = _gather_dat_files(chat_attach_dir, _month_candidates(send_time), all_months=False)
     all_files_cache: list[Path] | None = None
 
-    def _get_all_files() -> list[Path]:
+    def _get_other_months() -> list[Path]:
         nonlocal all_files_cache
         if all_files_cache is None:
             all_files_cache = _gather_dat_files(chat_attach_dir, [], all_months=True)
-        return all_files_cache
+        seen_month = {p.resolve() for p in month_files}
+        return [p for p in all_files_cache if p.resolve() not in seen_month]
 
     target_md5 = img_meta.get("md5") if img_meta else None
-    target_sizes = {
-        v
-        for key in ("hd_length", "length", "hevc_mid_size", "thumb_length")
-        if img_meta and isinstance((v := img_meta.get(key)), int)
-    }
+    mid_len = img_meta.get("length") if img_meta and isinstance(img_meta.get("length"), int) else None
+    hd_len = img_meta.get("hd_length") if img_meta and isinstance(img_meta.get("hd_length"), int) else None
+    hevc_mid_len = img_meta.get("hevc_mid_size") if img_meta and isinstance(img_meta.get("hevc_mid_size"), int) else None
+    thumb_len = img_meta.get("thumb_length") if img_meta and isinstance(img_meta.get("thumb_length"), int) else None
+    target_sizes = {v for v in (hd_len, mid_len, hevc_mid_len, thumb_len) if v is not None}
+
+    decrypt_cache: dict[Path, tuple[str, str] | None] = {}
+    md5_contradicted_files: set[Path] = set()
+    contradicted_stems: set[tuple[Path, str]] = set()
 
     def _safe_diff(path: Path) -> float:
         try:
@@ -861,92 +1253,220 @@ def _locate_and_decrypt_message(
         except OSError:
             return float("inf")
 
-    def _search_pool(pool: list[Path]) -> tuple[Path | None, str]:
-        if not pool:
-            return None, ""
-        # Strategy 1: O(1) header payload size match + cryptographic MD5 verification
-        if target_sizes:
-            size_hits = sorted(
-                ((_safe_diff(p), p) for p in pool if peek_dat_payload_size(p) in target_sizes),
-                key=lambda item: item[0],
+    def _inspect_candidate(candidate: Path) -> tuple[str, str] | None:
+        resolved = candidate.resolve()
+        if resolved in decrypt_cache:
+            return decrypt_cache[resolved]
+        try:
+            dec = decrypt_dat_file(
+                candidate,
+                aes,
+                v2_key_box,
+                account_dir=account_dir,
+                explicit_wxid=explicit_wxid,
+                kvcomm_dir=kvcomm_dir,
+                transcode_wxgf=False,
             )
-            fallback_hit: Path | None = None
-            for _, candidate in size_hits:
-                if target_md5 and not candidate.name.lower().endswith("_t.dat"):
-                    try:
-                        dec = decrypt_dat_file(
-                            candidate,
-                            aes,
-                            v2_key_box,
-                            account_dir=account_dir,
-                            explicit_wxid=explicit_wxid,
-                            kvcomm_dir=kvcomm_dir,
-                            transcode_wxgf=False,
-                        )
-                        if dec["orig_md5"] == target_md5:
-                            return candidate, "exact_md5"
-                    except Exception:
-                        continue
-                if fallback_hit is None:
-                    fallback_hit = candidate
-            if fallback_hit is not None:
-                return fallback_hit, "exact_size"
+            info = (str(dec["orig_md5"]), str(dec["orig_format"]))
+        except Exception:
+            info = None
+        decrypt_cache[resolved] = info
+        if info is not None and target_md5 and info[0] != target_md5:
+            md5_contradicted_files.add(resolved)
+            low = candidate.name.lower()
+            if not low.endswith(("_t.dat", "_h.dat", "_b.dat", "_c.dat")):
+                psizes = peek_dat_payload_sizes(candidate)
+                possible_distinct_hevc = (
+                    info[1] == "wxgf"
+                    and hevc_mid_len is not None
+                    and hevc_mid_len != mid_len
+                    and hevc_mid_len in psizes
+                )
+                if not possible_distinct_hevc:
+                    contradicted_stems.add((candidate.parent.resolve(), _dat_stem(candidate.name)))
+        return info
 
-        # Strategy 2: MD5 check against up to 20 closest-mtime non-thumb files
-        if target_md5:
-            near = sorted(pool, key=_safe_diff)[:20]
-            for candidate in near:
-                if candidate.name.lower().endswith("_t.dat"):
+    def _thumb_stem_contradicted(thumb_path: Path) -> tuple[bool, Path | None]:
+        """Verify whether a ``_t.dat`` candidate's stem is contradicted by a mid sibling."""
+        stem_key = (thumb_path.parent.resolve(), _dat_stem(thumb_path.name))
+        if stem_key in contradicted_stems:
+            return True, None
+        if not target_md5:
+            return False, None
+        mid_sibling = thumb_path.parent / f"{stem_key[1]}.dat"
+        if _is_usable_dat_file(mid_sibling, chat_attach_dir.resolve()):
+            info = _inspect_candidate(mid_sibling)
+            if info is not None:
+                if info[0] == target_md5:
+                    return False, mid_sibling
+                if stem_key in contradicted_stems:
+                    return True, None
+        return False, None
+
+    def _find_exact_md5_by_size(pool: list[Path]) -> Path | None:
+        if not pool or not target_md5 or not target_sizes:
+            return None
+        size_hits = sorted(
+            ((_safe_diff(p), p) for p in pool if not p.name.lower().endswith("_t.dat") and (peek_dat_payload_sizes(p) & target_sizes)),
+            key=lambda item: item[0],
+        )
+        for _, candidate in size_hits:
+            info = _inspect_candidate(candidate)
+            if info is not None and info[0] == target_md5:
+                return candidate
+        return None
+
+    def _find_exact_md5_near(pool: list[Path]) -> Path | None:
+        if not pool or not target_md5:
+            return None
+        near = sorted((p for p in pool if not p.name.lower().endswith("_t.dat")), key=_safe_diff)[:20]
+        for candidate in near:
+            info = _inspect_candidate(candidate)
+            if info is not None and info[0] == target_md5:
+                return candidate
+        return None
+
+    def _find_exact_size_fallback(pool: list[Path]) -> tuple[Path | None, str]:
+        if not pool or not target_sizes:
+            return None, ""
+        size_hits = sorted(
+            ((_safe_diff(p), p, psizes) for p in pool if (psizes := peek_dat_payload_sizes(p)) & target_sizes),
+            key=lambda item: item[0],
+        )
+        for _, candidate, psizes in size_hits:
+            low = candidate.name.lower()
+            if low.endswith("_t.dat"):
+                if thumb_len is None or thumb_len not in psizes:
                     continue
-                try:
-                    dec = decrypt_dat_file(
-                        candidate,
-                        aes,
-                        v2_key_box,
-                        account_dir=account_dir,
-                        explicit_wxid=explicit_wxid,
-                        kvcomm_dir=kvcomm_dir,
-                        transcode_wxgf=False,
-                    )
-                    if dec["orig_md5"] == target_md5:
-                        return candidate, "exact_md5"
-                except Exception:
+                contradicted, exact_mid = _thumb_stem_contradicted(candidate)
+                if exact_mid is not None:
+                    return exact_mid, "exact_md5"
+                if contradicted:
                     continue
+                return candidate, "exact_size"
+            if target_md5:
+                info = _inspect_candidate(candidate)
+                if info is None:
+                    continue
+                if info[0] == target_md5:
+                    return candidate, "exact_md5"
+                stem_key = (candidate.parent.resolve(), _dat_stem(candidate.name))
+                if stem_key in contradicted_stems:
+                    continue
+                distinct_hd = low.endswith("_h.dat") and hd_len is not None and hd_len != mid_len and hd_len in psizes
+                distinct_hevc = (
+                    info[1] == "wxgf"
+                    and hevc_mid_len is not None
+                    and hevc_mid_len != mid_len
+                    and hevc_mid_len in psizes
+                )
+                if distinct_hd or distinct_hevc:
+                    return candidate, "exact_size"
+                continue
+            return candidate, "exact_size"
         return None, ""
 
-    matched_file, match_method = _search_pool(month_files)
+    matched_file: Path | None = None
+    match_method = ""
 
-    # Cross-month download fallback when metadata is known (e.g., older image opened later)
-    if matched_file is None and (target_sizes or target_md5):
-        seen_month = {p.resolve() for p in month_files}
-        other_months = [p for p in _get_all_files() if p.resolve() not in seen_month]
-        matched_file, match_method = _search_pool(other_months)
+    # Tier 1: exact_md5 via O(1) size hits (message month -> other months)
+    if target_md5 and target_sizes:
+        matched_file = _find_exact_md5_by_size(month_files)
+        if matched_file is None:
+            matched_file = _find_exact_md5_by_size(_get_other_months())
+        if matched_file is not None:
+            match_method = "exact_md5"
 
-    # Strategy 3: Closest file mtime within 15 minutes inside the message's month window
+    # Tier 2: exact_md5 via closest-mtime scan (message month -> other months)
+    if matched_file is None and target_md5:
+        matched_file = _find_exact_md5_near(month_files)
+        if matched_file is None:
+            matched_file = _find_exact_md5_near(_get_other_months())
+        if matched_file is not None:
+            match_method = "exact_md5"
+
+    # Tier 3: exact_size fallback (only after ALL exact_md5 tiers across months)
+    if matched_file is None and target_sizes:
+        matched_file, match_method = _find_exact_size_fallback(month_files)
+        if matched_file is None:
+            matched_file, match_method = _find_exact_size_fallback(_get_other_months())
+
+    # Tier 4: timestamp proximity fallback inside message month (only if not contradicted)
     if matched_file is None:
         if not month_files:
             raise RuntimeError(
                 f"本地未找到该会话当月图片目录或缓存文件（msg/attach/{chat_hash}），可能尚未在电脑微信中下载该图。"
             )
-        closest = min(month_files, key=_safe_diff)
-        diff = _safe_diff(closest)
-        if diff > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
+        proximity_candidates = sorted(((_safe_diff(p), p) for p in month_files), key=lambda item: item[0])
+        for diff, candidate in proximity_candidates:
+            if diff > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
+                break
+            low = candidate.name.lower()
+            if low.endswith("_t.dat"):
+                if thumb_len is not None and thumb_len not in peek_dat_payload_sizes(candidate):
+                    continue
+                contradicted, exact_mid = _thumb_stem_contradicted(candidate)
+                if exact_mid is not None:
+                    matched_file, match_method = exact_mid, "exact_md5"
+                    break
+                if contradicted:
+                    continue
+                matched_file = candidate
+                match_method = f"timestamp_proximity_{int(diff)}s"
+                break
+            if target_md5:
+                info = _inspect_candidate(candidate)
+                if info is not None and info[0] == target_md5:
+                    matched_file, match_method = candidate, "exact_md5"
+                    break
+                continue
+            if target_sizes and not (peek_dat_payload_sizes(candidate) & target_sizes):
+                # Reject non-thumbnail candidates contradicted by known size metadata
+                continue
+            matched_file = candidate
+            match_method = f"timestamp_proximity_{int(diff)}s"
+            break
+        if matched_file is None:
+            closest_diff = int(proximity_candidates[0][0])
             raise RuntimeError(
-                f"未找到与消息 #{local_id} 精确匹配的本地 .dat 图片（当月最近文件时间差 {int(diff)} 秒）。"
+                f"未找到与消息 #{local_id} 精确匹配的本地 .dat 图片（当月最近文件时间差 {closest_diff} 秒）。"
             )
-        matched_file = closest
-        match_method = f"timestamp_proximity_{int(diff)}s"
 
+    # Sibling variant selection preserving negative MD5 evidence
+    resolved_root = chat_attach_dir.resolve()
     stem = _dat_stem(matched_file.name)
-    siblings = [
+    raw_siblings = [
         p
         for p in matched_file.parent.glob("*.dat")
-        if p.is_file() and _dat_stem(p.name) == stem and p.stat().st_size >= 16
+        if _dat_stem(p.name) == stem and _is_usable_dat_file(p, resolved_root)
     ]
-    if not siblings:
-        siblings = [matched_file]
-    siblings.sort(key=lambda p: _dat_variant_rank(p.name, prefer)[0])
-    chosen = siblings[0]
+    matched_is_thumb = matched_file.name.lower().endswith("_t.dat")
+    eligible_siblings: list[Path] = []
+    for sib in raw_siblings:
+        sib_resolved = sib.resolve()
+        if sib_resolved == matched_file.resolve():
+            eligible_siblings.append(sib)
+            continue
+        if sib_resolved in md5_contradicted_files:
+            continue
+        if matched_is_thumb and target_md5 and not sib.name.lower().endswith("_t.dat"):
+            # Do not promote a weak thumbnail match to a sibling that contradicts target_md5
+            info = _inspect_candidate(sib)
+            if info is None:
+                continue
+            if info[0] != target_md5:
+                sib_low = sib.name.lower()
+                psizes = peek_dat_payload_sizes(sib)
+                ok_hd = sib_low.endswith("_h.dat") and hd_len is not None and hd_len != mid_len and hd_len in psizes
+                ok_hevc = info[1] == "wxgf" and hevc_mid_len is not None and hevc_mid_len != mid_len and hevc_mid_len in psizes
+                if not (ok_hd or ok_hevc):
+                    continue
+        eligible_siblings.append(sib)
+
+    if not eligible_siblings:
+        eligible_siblings = [matched_file]
+    eligible_siblings.sort(key=lambda p: _dat_variant_rank(p.name, prefer)[0])
+    chosen = eligible_siblings[0]
     _, variant = _dat_variant_rank(chosen.name, prefer)
     dec = decrypt_dat_file(
         chosen,
@@ -957,7 +1477,15 @@ def _locate_and_decrypt_message(
         kvcomm_dir=kvcomm_dir,
         transcode_wxgf=transcode_wxgf,
     )
-    return {
+
+    reported_method = match_method
+    if chosen.resolve() != matched_file.resolve():
+        if target_md5 and dec["orig_md5"] == target_md5:
+            reported_method = "exact_md5"
+        elif match_method == "exact_md5":
+            reported_method = "exact_md5_sibling"
+
+    result: dict[str, object] = {
         "message_id": msg["message_id"],
         "local_id": local_id,
         "conversation_id": msg["conversation_id"],
@@ -966,9 +1494,9 @@ def _locate_and_decrypt_message(
         "sender_name": msg["sender_name"],
         "send_time": send_time,
         "send_time_iso_utc": msg["send_time_iso_utc"],
-        "match_method": match_method,
+        "match_method": reported_method,
         "variant": variant,
-        "available_variants": [_dat_variant_rank(p.name, prefer)[1] for p in siblings],
+        "available_variants": [_dat_variant_rank(p.name, prefer)[1] for p in eligible_siblings],
         "source_dat": str(chosen),
         "orig_format": dec["orig_format"],
         "output_format": dec["output_format"],
@@ -977,11 +1505,18 @@ def _locate_and_decrypt_message(
         "encryption": dec["encryption"],
         "bytes": dec["bytes"],
     }
+    if chosen.resolve() != matched_file.resolve():
+        result["matched_source_dat"] = str(matched_file)
+    return result
 
 
 def _safe_dat_filename(src: Path, output_format: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9._-]", "_", src.stem)[:64].strip("._") or "image"
-    return f"{stem}.{output_format}"
+    candidate = f"{stem}.{output_format}"
+    is_reserved = getattr(os.path, "isreserved", None)
+    if callable(is_reserved) and is_reserved(candidate):
+        candidate = f"img_{candidate}"
+    return candidate
 
 
 def _publish_staging(staging: Path, out_dir: Path, prior_error: BaseException | None = None) -> None:
@@ -1016,24 +1551,39 @@ def dispatch(args) -> int:
     if dat_arg:
         if list_only:
             raise ValueError("--dat 单文件模式不支持 --list")
+        disallowed = [
+            flag
+            for flag, attr in (
+                ("--conversation-id", "conversation_id"),
+                ("--local-id", "local_id"),
+                ("--message-id", "message_id"),
+                ("--since", "since"),
+                ("--until", "until"),
+                ("--limit", "limit"),
+            )
+            if getattr(args, attr, None) is not None
+        ]
+        if disallowed:
+            raise ValueError(f"--dat 单文件模式不支持快照筛选参数：{', '.join(disallowed)}")
         if not out_dir_arg:
             raise ValueError("解密模式必须指定全新的 --out-dir 输出目录")
         src = Path(dat_arg).resolve()
         if not src.is_file():
             raise FileNotFoundError(src)
-        account_dir = (
-            _normalize_account_dir(Path(account_dir_arg))
-            if account_dir_arg
-            else _infer_account_dir_from_dat(src)
-        )
-        out_dir = Path(out_dir_arg).absolute()
-        protected = [src.parent]
-        if account_dir is not None:
-            protected.append(account_dir)
-        _assert_safe_image_out_dir(protected, out_dir)
+        inferred_account = _infer_account_dir_from_dat(src)
+        explicit_account = _normalize_account_dir(Path(account_dir_arg)) if account_dir_arg else None
+        account_dir = explicit_account or inferred_account
 
-        out_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+        out_dir = Path(out_dir_arg)
+        protected: list[Path] = [src.parent]
+        for root in (inferred_account, explicit_account):
+            if root is not None:
+                protected.append(root)
+        _assert_safe_image_out_dir(protected, out_dir)
+        out_dir_abs = Path(os.path.normpath(str(out_dir.absolute())))
+
+        out_dir_abs.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{out_dir_abs.name}.staging-", dir=out_dir_abs.parent))
         v2_key_box: list[tuple[bytes, int] | None] = [None]
         try:
             with WindowsAesEcb() as aes:
@@ -1052,14 +1602,14 @@ def dispatch(args) -> int:
             assert isinstance(payload, bytes)
             with (staging / filename).open("xb") as stream:
                 stream.write(payload)
-            _publish_staging(staging, out_dir)
+            _publish_staging(staging, out_dir_abs)
         except BaseException as error:
-            _publish_staging(staging, out_dir, error)
+            _publish_staging(staging, out_dir_abs, error)
             raise
         finally:
             v2_key_box[0] = None
 
-        final_path = out_dir / filename
+        final_path = out_dir_abs / filename
         item = {
             "success": True,
             "source_dat": str(src),
@@ -1079,7 +1629,7 @@ def dispatch(args) -> int:
             failed=0,
             third_party_dependencies=0,
             keys_persisted=False,
-            output_dir=str(out_dir),
+            output_dir=str(out_dir_abs),
             images=[item],
         )
         return 0
@@ -1100,6 +1650,9 @@ def dispatch(args) -> int:
     else:
         limit = req_limit
 
+    # Detect duplicate shard-local IDs before truncating to default limit=1
+    fetch_limit = max(limit, 2) if (local_id is not None and message_id is None and not list_only) else limit
+
     status, chat_hash, resolved_cid, resolved_name, records = _collect_conversation_images(
         directory,
         conversation,
@@ -1107,19 +1660,17 @@ def dispatch(args) -> int:
         message_id=message_id,
         since=since,
         until=until,
-        limit=limit,
+        limit=fetch_limit,
     )
 
-    account_dir = (
-        _normalize_account_dir(Path(account_dir_arg))
-        if account_dir_arg
-        else _infer_account_dir_from_snapshot(directory)
-    )
+    inferred_account = _infer_account_dir_from_snapshot(directory)
+    explicit_account = _normalize_account_dir(Path(account_dir_arg)) if account_dir_arg else None
+    account_dir = explicit_account or inferred_account
 
     if list_only:
         attach_present = bool(
             account_dir is not None
-            and (account_dir / "msg" / "attach" / chat_hash).is_dir()
+            and _is_safe_local_dir(account_dir / "msg" / "attach" / chat_hash)
         )
         backend.emit(
             success=True,
@@ -1133,20 +1684,31 @@ def dispatch(args) -> int:
         )
         return 0
 
+    if local_id is not None and message_id is None and len(records) > 1:
+        ids = ", ".join(str(r["message_id"]) for r in records[:5])
+        raise ValueError(
+            f"local_id={local_id} 在多个消息分片中存在歧义，请改用 --message-id 精确指定：{ids}"
+        )
+
     if not out_dir_arg:
         raise ValueError("解密模式必须指定全新的 --out-dir 输出目录（仅列出图片请使用 --list）")
-    if account_dir is None or not (account_dir / "msg" / "attach").is_dir():
+    if account_dir is None or not _is_safe_local_dir(account_dir / "msg" / "attach"):
         raise ValueError(
             "无法定位个人微信账号的 msg/attach 目录；请显式传入 --account-dir '<账号目录>'"
         )
     if not records:
         raise RuntimeError(f"会话 {resolved_name} 中未找到匹配的图片消息")
 
-    out_dir = Path(out_dir_arg).absolute()
-    _assert_safe_image_out_dir([directory, account_dir], out_dir)
+    out_dir = Path(out_dir_arg)
+    protected_roots: list[Path] = [directory]
+    for root in (inferred_account, explicit_account):
+        if root is not None:
+            protected_roots.append(root)
+    _assert_safe_image_out_dir(protected_roots, out_dir)
+    out_dir_abs = Path(os.path.normpath(str(out_dir.absolute())))
 
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+    out_dir_abs.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir_abs.name}.staging-", dir=out_dir_abs.parent))
     v2_key_box = [None]
     results: list[dict[str, object]] = []
     decrypted_count = 0
@@ -1157,6 +1719,7 @@ def dispatch(args) -> int:
         with WindowsAesEcb() as aes:
             cng_ecb_self_test(aes)
             for msg in records:
+                written_file: Path | None = None
                 try:
                     res = _locate_and_decrypt_message(
                         msg,
@@ -1179,18 +1742,22 @@ def dispatch(args) -> int:
                     while filename in used_names:
                         filename = f"{base_name}_{counter}.{ext}"
                         counter += 1
-                    used_names.add(filename)
 
                     payload = res.pop("bytes")
                     assert isinstance(payload, bytes)
-                    with (staging / filename).open("xb") as stream:
+                    target_file = staging / filename
+                    written_file = target_file
+                    with target_file.open("xb") as stream:
                         stream.write(payload)
-                    res["output_path"] = str(out_dir / filename)
+                    used_names.add(filename)
+                    res["output_path"] = str(out_dir_abs / filename)
                     res["output_bytes"] = len(payload)
                     res["success"] = True
                     results.append(res)
                     decrypted_count += 1
                 except Exception as exc:
+                    if written_file is not None and written_file.exists():
+                        written_file.unlink()
                     failed_count += 1
                     results.append(
                         {
@@ -1206,9 +1773,9 @@ def dispatch(args) -> int:
             first_err = results[0].get("error", "图片解密失败") if results else "图片解密失败"
             raise RuntimeError(str(first_err))
 
-        _publish_staging(staging, out_dir)
+        _publish_staging(staging, out_dir_abs)
     except BaseException as error:
-        _publish_staging(staging, out_dir, error)
+        _publish_staging(staging, out_dir_abs, error)
         raise
     finally:
         v2_key_box[0] = None
@@ -1222,7 +1789,7 @@ def dispatch(args) -> int:
         failed=failed_count,
         third_party_dependencies=0,
         keys_persisted=False,
-        output_dir=str(out_dir),
+        output_dir=str(out_dir_abs),
         images=results,
     )
     return 0 if all_ok else 1

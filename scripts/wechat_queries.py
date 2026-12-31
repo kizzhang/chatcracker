@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import sqlite3
 import struct
 import winreg
@@ -361,7 +360,7 @@ def dispatch(args):
                 stdlib_zstd=zstd_available,
                 cng_aes256_self_test='ok',
                 cng_aes128_ecb_self_test='ok',
-                ffmpeg_available=bool(shutil.which('ffmpeg')),
+                ffmpeg_available=bool(wechat_images.resolve_ffmpeg()),
                 kvcomm_stat_files_found=len(wechat_images.kvcomm_stat_files()),
                 elevated=elevated,
                 same_session_weixin_process_count=weixin_count,
