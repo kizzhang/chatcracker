@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zlib
 
 import wechat_backend as backend
@@ -46,6 +46,8 @@ MAX_WXGF_SEGMENTS = 8
 MIN_WXGF_SEGMENT_BYTES = 16
 MAX_IMAGE_XML_CHARS = 500_000
 MAX_XML_INT_DIGITS = 18
+MAX_XML_ELEMENTS = 4096
+MAX_XML_ATTRS = 4096
 MAX_CONTAINER_CHUNKS = 65_536
 MAX_BMP_RLE_OPS = 1_000_000
 TIMESTAMP_FALLBACK_WINDOW_SECONDS = 900
@@ -493,8 +495,12 @@ def _validate_gif(data: bytes) -> bool:
 def _is_valid_vp8_payload(data: bytes, offset: int, size: int) -> bool:
     if size < 10 or offset + size > len(data):
         return False
-    # RFC 6386 §9.1 / RFC 9649: WebP VP8 chunks must be keyframes with start code 9d 01 2a.
-    if (data[offset] & 0x01) != 0 or data[offset + 3 : offset + 6] != b"\x9d\x01\x2a":
+    # RFC 6386 §9.1 / RFC 9649: WebP VP8 chunks must be keyframes with start code 9d 01 2a
+    # and a first-partition length that fits inside the chunk payload.
+    frame_tag = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16)
+    if (frame_tag & 0x01) != 0 or data[offset + 3 : offset + 6] != b"\x9d\x01\x2a":
+        return False
+    if 10 + (frame_tag >> 5) > size:
         return False
     w_raw, h_raw = struct.unpack_from("<HH", data, offset + 6)
     return (w_raw & 0x3FFF) > 0 and (h_raw & 0x3FFF) > 0
@@ -851,11 +857,109 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     return attrs, False, had_truncated_img
 
 
+class _XmlAbort(Exception):
+    pass
+
+
+def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool]:
+    """Bounded streaming XML attribute extractor using Expat without namespace expansion.
+
+    Never constructs a DOM tree and disables namespace URI expansion so crafted
+    ``xmlns`` declarations cannot cause memory amplification. Raises
+    ``expat.ExpatError`` on malformed XML for the fallback lexical scanner.
+    """
+    attrs: dict[str, str] = {}
+    state = {"elements": 0, "attrs": 0, "imgs": 0, "rejected": False}
+
+    def _reject(*_args: object) -> None:
+        state["rejected"] = True
+        raise _XmlAbort()
+
+    def _start_elem(name: str, elem_attrs: dict[str, str]) -> None:
+        state["elements"] += 1
+        state["attrs"] += len(elem_attrs)
+        if state["elements"] > MAX_XML_ELEMENTS or state["attrs"] > MAX_XML_ATTRS:
+            _reject()
+        if name.lower() == "img":
+            state["imgs"] += 1
+            if state["imgs"] > 16:
+                _reject()
+            for k, v in elem_attrs.items():
+                if not _record_img_attr(attrs, k, v):
+                    _reject()
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    parser.UnparsedEntityDeclHandler = _reject
+    parser.NotationDeclHandler = _reject
+    parser.StartElementHandler = _start_elem
+    try:
+        parser.Parse(xml_body, True)
+    except _XmlAbort:
+        return {}, True
+    return attrs, state["rejected"]
+
+
+def _decode_image_content(value: object) -> tuple[str, str, bool]:
+    """Decode message/compress content for image metadata, checking size BEFORE redaction.
+
+    Returns ``(redacted_text, parse_status, oversized)``. Preserves ``queries.decode_content``
+    semantics while preventing credential redaction from shrinking an oversized XML payload
+    below ``MAX_IMAGE_XML_CHARS``.
+    """
+    if value is None or value == "" or value == b"":
+        return "", "empty", False
+    if isinstance(value, str):
+        if len(value) > MAX_IMAGE_XML_CHARS:
+            return "", "oversized_unresolved", True
+        return queries.redact(value), "utf8", False
+    if not isinstance(value, bytes):
+        return "", "unsupported_value", False
+    status = "utf8"
+    max_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
+    if value.startswith(b"\x28\xb5\x2f\xfd"):
+        try:
+            from compression.zstd import ZstdDecompressor
+        except ImportError as error:
+            raise RuntimeError("个人微信压缩消息需要 Python 3.14 的 compression.zstd") from error
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            remaining = value
+            while remaining:
+                decompressor = ZstdDecompressor()
+                chunk = decompressor.decompress(remaining, max_length=max_bytes - total + 1)
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_bytes:
+                    return "", "oversized_unresolved", True
+                if not decompressor.eof:
+                    return "", "zstd_unresolved", False
+                remaining = decompressor.unused_data
+            value = b"".join(chunks)
+            status = "zstd"
+        except Exception:
+            return "", "zstd_unresolved", False
+    elif len(value) > max_bytes:
+        return "", "oversized_unresolved", True
+    try:
+        decoded = value.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", "binary_unresolved", False
+    if len(decoded) > MAX_IMAGE_XML_CHARS:
+        return "", "oversized_unresolved", True
+    return queries.redact(decoded), status, False
+
+
 def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool, bool]:
     """Extract allowlisted image metadata and report ``(meta, conflict_or_rejected, incomplete)``."""
     if not raw_text:
         return None, False, False
     if len(raw_text) > MAX_IMAGE_XML_CHARS:
+        return None, True, True
+    upper_raw = raw_text.upper()
+    if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
     if "<img" not in raw_text.lower():
         return None, False, False
@@ -877,17 +981,8 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     conflict = False
     incomplete = False
     try:
-        doc = ET.fromstring(body[start:])
-        imgs = [elem for elem in doc.iter() if elem.tag.lower() == "img"]
-        if imgs:
-            for img_elem in imgs:
-                for k, v in img_elem.attrib.items():
-                    if not _record_img_attr(attrs, k, v):
-                        conflict = True
-                        break
-                if conflict:
-                    break
-    except ET.ParseError:
+        attrs, conflict = _parse_xml_img_attrs_expat(body[start:])
+    except expat.ExpatError:
         attrs, conflict, incomplete = _parse_img_tag_attrs_fallback(body[start:])
     if conflict:
         return None, True, True
@@ -895,15 +990,21 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         return None, False, incomplete
 
     meta: dict[str, object] = {}
-    md5_val = (attrs.get("md5") or "").strip().lower()
-    if re.fullmatch(r"[0-9a-f]{32}", md5_val):
-        meta["md5"] = md5_val
+    md5_raw = attrs.get("md5")
+    if md5_raw is not None:
+        md5_val = md5_raw.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{32}", md5_val):
+            meta["md5"] = md5_val
+        elif md5_val:
+            incomplete = True
     for dst, src in _XML_INT_FIELDS:
         raw_num = (attrs.get(src) or "").strip()
         if raw_num.isascii() and raw_num.isdigit() and len(raw_num) <= MAX_XML_INT_DIGITS:
             parsed = int(raw_num)
             if parsed > 0:
                 meta[dst] = parsed
+        elif raw_num and src in _XML_IDENT_KEYS:
+            incomplete = True
     return (meta or None), False, incomplete
 
 
@@ -1928,13 +2029,29 @@ def _dat_stem(name: str) -> str:
     return re.sub(r"(_[htbc])?\.dat$", "", name, flags=re.IGNORECASE)
 
 
-def _is_usable_dat_file(path: Path, allowed_root: Path) -> bool:
-    if wc._is_reparse_path(path):
-        return False
+def _lstat_path_state(path: Path) -> tuple[str, os.stat_result | None]:
+    """Classify a path via ``os.lstat()`` without swallowing permission or I/O errors."""
     try:
         st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size < 16:
-            return False
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except OSError:
+        return "error", None
+    attrs = getattr(st, "st_file_attributes", 0)
+    if stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400):
+        return "reparse", st
+    if stat.S_ISDIR(st.st_mode):
+        return "dir", st
+    if stat.S_ISREG(st.st_mode):
+        return "file", st
+    return "other", st
+
+
+def _is_usable_dat_file(path: Path, allowed_root: Path) -> bool:
+    state, st = _lstat_path_state(path)
+    if state != "file" or st is None or st.st_size < 16:
+        return False
+    try:
         resolved = path.resolve()
         return allowed_root in resolved.parents
     except OSError:
@@ -2011,8 +2128,11 @@ def _collect_conversation_images(
                     continue
                 if len(heap) == limit and (row["create_time"] or 0) < heap[0][0]:
                     break
-                text, primary_status = queries.decode_content(row["message_content"])
+                text, primary_status, primary_oversized = _decode_image_content(row["message_content"])
                 primary_meta, primary_conflict, primary_incomplete = _extract_image_meta_with_status(text)
+                if primary_oversized:
+                    primary_conflict = True
+                    primary_incomplete = True
                 fallback_text = ""
                 fallback_status = "empty"
                 fallback_meta: dict[str, object] | None = None
@@ -2020,9 +2140,12 @@ def _collect_conversation_images(
                 fallback_incomplete = False
                 has_fallback_raw = row["compress_content"] is not None and row["compress_content"] not in ("", b"")
                 if has_fallback_raw:
-                    fallback_text, fallback_status = queries.decode_content(row["compress_content"])
+                    fallback_text, fallback_status, fallback_oversized = _decode_image_content(row["compress_content"])
                     if fallback_text:
                         fallback_meta, fallback_conflict, fallback_incomplete = _extract_image_meta_with_status(fallback_text)
+                    if fallback_oversized:
+                        fallback_conflict = True
+                        fallback_incomplete = True
 
                 primary_unresolved = primary_status not in ("empty", "utf8", "zstd")
                 fallback_unresolved = fallback_status not in ("empty", "utf8", "zstd")
@@ -2134,10 +2257,8 @@ def _gather_dat_files(
     budget = budget_left if budget_left is not None else [MAX_ATTACH_SCAN_ENTRIES]
     truncated = truncated_flag if truncated_flag is not None else [False]
     if not _is_safe_local_dir(chat_attach_dir):
-        try:
-            if chat_attach_dir.exists() or wc._is_reparse_path(chat_attach_dir):
-                truncated[0] = True
-        except OSError:
+        attach_state, _ = _lstat_path_state(chat_attach_dir)
+        if attach_state != "missing":
             truncated[0] = True
         return []
     try:
@@ -2166,12 +2287,11 @@ def _gather_dat_files(
                     if exclude_months and entry.name in exclude_months:
                         continue
                     d = Path(entry.path)
-                    try:
-                        if not wc._is_reparse_path(d) and d.is_dir():
-                            ym_dirs.append(d)
-                    except OSError:
+                    d_state, _ = _lstat_path_state(d)
+                    if d_state == "dir":
+                        ym_dirs.append(d)
+                    elif d_state in ("reparse", "error"):
                         truncated[0] = True
-                        continue
         except OSError:
             truncated[0] = True
         ym_dirs.sort(key=lambda p: _ym_sort_key(p.name, target_ym_index))
@@ -2182,16 +2302,20 @@ def _gather_dat_files(
         if budget[0] <= 0:
             truncated[0] = True
             return files
-        try:
-            if wc._is_reparse_path(ym_dir):
-                continue
-            img_dir = ym_dir / "Img"
-            if wc._is_reparse_path(img_dir) or not img_dir.is_dir():
-                continue
-        except FileNotFoundError:
+        ym_state, _ = _lstat_path_state(ym_dir)
+        if ym_state == "missing":
             continue
-        except OSError:
-            truncated[0] = True
+        if ym_state != "dir":
+            if ym_state in ("reparse", "error"):
+                truncated[0] = True
+            continue
+        img_dir = ym_dir / "Img"
+        img_state, _ = _lstat_path_state(img_dir)
+        if img_state == "missing":
+            continue
+        if img_state != "dir":
+            if img_state in ("reparse", "error"):
+                truncated[0] = True
             continue
         try:
             with os.scandir(img_dir) as it:
@@ -2203,8 +2327,24 @@ def _gather_dat_files(
                     if not entry.name.lower().endswith(".dat"):
                         continue
                     item = Path(entry.path)
-                    if _is_usable_dat_file(item, resolved_root):
+                    item_state, st = _lstat_path_state(item)
+                    if item_state == "missing":
+                        continue
+                    if item_state != "file" or st is None:
+                        if item_state in ("reparse", "error"):
+                            truncated[0] = True
+                        continue
+                    if st.st_size < 16:
+                        continue
+                    try:
+                        resolved_item = item.resolve()
+                    except OSError:
+                        truncated[0] = True
+                        continue
+                    if resolved_root in resolved_item.parents:
                         files.append(item)
+                    else:
+                        truncated[0] = True
         except OSError:
             truncated[0] = True
             continue
@@ -2617,10 +2757,11 @@ def _locate_and_decrypt_message(
             if target_md5:
                 return (
                     sib_fmt == "wxgf"
+                    and mid_len is not None
                     and hevc_mid_len is not None
                     and sib_size == hevc_mid_len
                     and hevc_mid_len != matched_size
-                    and (mid_len is None or hevc_mid_len != mid_len)
+                    and hevc_mid_len != mid_len
                 )
             exp = _expected_sizes(sib_name, sib_fmt)
             return bool(exp and sib_size in exp and sib_size != matched_size)

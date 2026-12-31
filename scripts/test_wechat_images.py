@@ -283,6 +283,8 @@ class WeChatImageTests(unittest.TestCase):
         anmf_bad_vp8l = bytes(16) + vp8l_bad_ver
         webp_anmf_bad_vp8l = b"RIFF" + struct.pack("<I", 4 + 8 + len(anmf_bad_vp8l)) + b"WEBP" + b"ANMF" + struct.pack("<I", len(anmf_bad_vp8l)) + anmf_bad_vp8l
         webp_vp8_zero_hdr = b"RIFF" + struct.pack("<I", 4 + 8 + 10) + b"WEBP" + b"VP8 " + struct.pack("<I", 10) + bytes(10)
+        vp8_trunc_part = b"\x00\x20\x00\x9d\x01\x2a\x01\x00\x01\x00"  # first_part_size=256 > remaining 0 bytes
+        webp_vp8_trunc_part = b"RIFF" + struct.pack("<I", 4 + 8 + 10) + b"WEBP" + b"VP8 " + struct.pack("<I", 10) + vp8_trunc_part
         anmf_many_bad = (b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload) * 1024 + (
             b"ANMF" + struct.pack("<I", len(anmf_empty_payload)) + anmf_empty_payload
         )
@@ -295,7 +297,8 @@ class WeChatImageTests(unittest.TestCase):
             jpg_no_sos_hdr, jpg_sos_before_sof, bmp_rle8_trunc_delta, bmp_rle8_trunc_abs,
             bmp_rle4_no_eob, webp_trailing_junk, webp_extra_past_riff, webp_riff_plus_one,
             webp_odd_missing_pad, webp_anmf_pad_overflow, webp_vp8l_zero_sig,
-            webp_vp8l_bad_ver, webp_anmf_bad_vp8l, webp_vp8_zero_hdr, webp_bad_chunk_1025,
+            webp_vp8l_bad_ver, webp_anmf_bad_vp8l, webp_vp8_zero_hdr, webp_vp8_trunc_part,
+            webp_bad_chunk_1025,
         ):
             with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
                 img.decrypt_dat_bytes(bad, self.aes, [None])
@@ -373,6 +376,35 @@ class WeChatImageTests(unittest.TestCase):
             '<parent><img length="1600"' + (" " * 16385) + "/>",
         ):
             self.assertEqual(img._extract_image_meta_with_status(bad_trunc), (None, True, True))
+
+        # Prohibited XML declarations without <img still return rejected/unresolved
+        self.assertEqual(img._extract_image_meta_with_status("<!DOCTYPE msg><msg/>"), (None, True, True))
+        self.assertEqual(img._extract_image_meta_with_status('<!ENTITY a "b">'), (None, True, True))
+
+        # Nonempty invalid 31-hex md5 marks incomplete=True while keeping valid numeric fields
+        self.assertEqual(
+            img._extract_image_meta_with_status('<msg><img md5="0123456789abcdef0123456789abcde" length="1600"/></msg>'),
+            ({"length": 1600}, False, True),
+        )
+
+        # Streaming Expat parser avoids namespace-URI memory amplification and caps element count
+        import tracemalloc
+        ns_uri = "http://example.invalid/" + ("n" * 4000)
+        ns_xml = (
+            f'<msg xmlns:p="{ns_uri}">'
+            + "".join(f"<p:e{i}/>" for i in range(2000))
+            + '<img md5="0123456789abcdef0123456789abcdef" length="1600"/></msg>'
+        )
+        tracemalloc.start()
+        try:
+            ns_res = img._extract_image_meta_with_status(ns_xml)
+            _, peak_ns = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(ns_res, ({"md5": "0123456789abcdef0123456789abcdef", "length": 1600}, False, False))
+        self.assertLess(peak_ns, 2 * 1024 * 1024)
+        too_many_elems = "<msg>" + ("<a/>" * (img.MAX_XML_ELEMENTS + 5)) + '<img length="1600"/></msg>'
+        self.assertEqual(img._extract_image_meta_with_status(too_many_elems), (None, True, True))
 
     def test_v2_v1_padding_corruption_zero_aes_and_trailing_nul_gif(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -906,7 +938,8 @@ class WeChatImageTests(unittest.TestCase):
                 )
             p_red_t.unlink()
 
-            # 5e5. Interrupted directory enumeration marks scan incomplete and blocks weak size fallback
+            # 5e5. Interrupted scandir, directory PermissionError, and candidate lstat PermissionError
+            #      all mark scan incomplete and block weak size/timestamp fallbacks (while missing months do not).
             p_wrong_t = img_dir / "interrupted_t.dat"
             p_wrong_t.write_bytes(build_v2_or_v1_dat(self.aes, wrong_thumb_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             os.utime(p_wrong_t, (send_time, send_time))
@@ -927,6 +960,38 @@ class WeChatImageTests(unittest.TestCase):
                         [None],
                         kvcomm_dir=kvcomm,
                     )
+
+            # PermissionError on adjacent month directory or sibling candidate .dat via os.lstat sets truncated=True
+            denied_month = account_dir / "msg" / "attach" / chat_hash / "2026-11" / "Img"
+            denied_month.mkdir(parents=True)
+            p_denied_dat = img_dir / "denied_candidate.dat"
+            p_denied_dat.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            orig_lstat = os.lstat
+
+            def deny_month_lstat(path, *a, **kw):
+                if Path(path) == denied_month or Path(path) == denied_month.parent:
+                    raise PermissionError(13, "Access is denied", str(path))
+                return orig_lstat(path, *a, **kw)
+
+            def deny_dat_lstat(path, *a, **kw):
+                if Path(path) == p_denied_dat:
+                    raise PermissionError(13, "Access is denied", str(path))
+                return orig_lstat(path, *a, **kw)
+
+            for deny_fn in (deny_month_lstat, deny_dat_lstat):
+                with patch.object(os, "lstat", side_effect=deny_fn):
+                    with self.assertRaisesRegex(RuntimeError, "扫描不完整|预算"):
+                        img._locate_and_decrypt_message(
+                            {**msg_tier2, "image_meta": {"md5": "c" * 32, "length": 8000, "thumb_length": len(wrong_thumb_case)}},
+                            chat_hash,
+                            account_dir,
+                            self.aes,
+                            [None],
+                            kvcomm_dir=kvcomm,
+                        )
+            p_denied_dat.unlink()
+            denied_month.rmdir()
+            denied_month.parent.rmdir()
             p_wrong_t.unlink()
 
             # 5e6. meta_unresolved=True also blocks different-digest sibling promotion over exact_md5
@@ -1106,6 +1171,22 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(14,1400,1,?,7,3,?,NULL)",
                     (send_time + 60, 12345),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(15,1500,1,?,8,3,?,NULL)",
+                    (send_time + 70, "<!DOCTYPE msg><msg/>"),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(16,1600,1,?,9,3,?,?)",
+                    (send_time + 80, '<!ENTITY a "b">', f'<msg><img length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(17,1700,1,?,10,3,?,NULL)",
+                    (send_time + 90, f'<msg><img aeskey="{"A" * (img.MAX_IMAGE_XML_CHARS + 5)}" length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(18,1800,1,?,11,3,?,NULL)",
+                    (send_time + 100, f'<msg><img md5="{"e" * 31}" length="{len(mid_jpg)}"/></msg>'),
+                )
             _, _, _, _, merged_recs = img._collect_conversation_images(snap, "alice", local_id=9, limit=5)
             self.assertEqual(merged_recs[0]["image_meta"]["md5"], mid_md5)
             self.assertFalse(merged_recs[0]["meta_unresolved"])
@@ -1117,7 +1198,7 @@ class WeChatImageTests(unittest.TestCase):
             p_decoy_m = img_dir / "e2e_decoy.dat"
             p_decoy_t.write_bytes(build_v2_or_v1_dat(self.aes, wrong_thumb_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             p_decoy_m.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
-            for lid in (11, 12, 13, 14):
+            for lid in (11, 12, 13, 14, 15, 16, 17, 18):
                 _, _, _, _, recs = img._collect_conversation_images(snap, "alice", local_id=lid, limit=5)
                 self.assertTrue(recs[0]["meta_unresolved"], f"local_id={lid} must preserve meta_unresolved=True")
                 os.utime(p_decoy_t, (recs[0]["send_time"], recs[0]["send_time"]))
