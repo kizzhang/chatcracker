@@ -184,7 +184,8 @@ def discover(data_root=None):
     return sorted(found)
 
 
-MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+# Upper bound on snapshot_manifest.json (matches ZSTD_MAX_OUTPUT; holds >100k table schemas).
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 
 
 def load_snapshot_manifest(directory, *, reject_reparse=False):
@@ -206,13 +207,21 @@ def load_snapshot_manifest(directory, *, reject_reparse=False):
                 raise ValueError('snapshot_manifest.json 不是普通文件')
             if fst.st_size > MAX_MANIFEST_BYTES:
                 raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
-            raw = stream.read(MAX_MANIFEST_BYTES + 1)
+            chunks = []
+            total = 0
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_MANIFEST_BYTES:
+                    raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
+                chunks.append(chunk)
+            raw = b''.join(chunks)
     except ValueError:
         raise
     except OSError as exc:
         raise ValueError('无法读取 snapshot_manifest.json') from exc
-    if len(raw) > MAX_MANIFEST_BYTES:
-        raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
     try:
         manifest = json.loads(raw.decode('utf-8'))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -279,8 +288,9 @@ def identities(root):
 
 
 def query_sessions(args, directory):
-    status = snapshot_status(directory)
-    root = db_root(directory)
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     names, hashes = identities(root)
     conversations = {}
     for shard in shards(root):
@@ -302,8 +312,9 @@ def query_sessions(args, directory):
 
 
 def query_messages(args, directory):
-    status = snapshot_status(directory)
-    root = db_root(directory)
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     names, hashes = identities(root)
     conversation = getattr(args, 'conversation_id', None)
     chat_hash = conversation if conversation and re.fullmatch(r'[a-f0-9]{32}', conversation) else (hashlib.md5(conversation.encode()).hexdigest() if conversation else None)
@@ -420,9 +431,9 @@ def dispatch(args):
         return query_sessions(args, directory)
     if args.command in ('messages', 'search'):
         return query_messages(args, directory)
-    status = snapshot_status(directory)
-    root = db_root(directory)
-    manifest = json.loads((directory / 'snapshot_manifest.json').read_text('utf-8'))
+    manifest = load_snapshot_manifest(directory)
+    status = snapshot_status(directory, manifest=manifest)
+    root = db_root(directory, manifest=manifest)
     records = []
     for item in manifest['databases']:
         relative = item['relative_path']

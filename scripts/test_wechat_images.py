@@ -414,7 +414,15 @@ class WeChatImageTests(unittest.TestCase):
         for benign_non_xml in ("[image]", "[图片]", "wxid_sender:\n[image]", "wxid_sender:\r\n[图片]"):
             self.assertEqual(img._extract_image_meta_with_status(benign_non_xml), (None, False, False))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
-        self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
+        self.assertIsNone(img.extract_image_meta(bom_cdata))
+        self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, True, True))
+        for unrecognized_xml in (
+            '<msg xmlns:m="urn:test"><m:img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></msg>',
+            '<msg>&lt;img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/&gt;</msg>',
+            '<msg><other/></msg>',
+            '<msg><img/></msg>',
+        ):
+            self.assertEqual(img._extract_image_meta_with_status(unrecognized_xml), (None, True, True))
         # Duplicate identifying attributes on single <img> vs ambiguous multi-<img> elements (e.g. quoted <img>)
         dup_multi = '<msg><img md5="" length="1600"/><img md5="   "/></msg>'
         dup_single = '<msg><img md5="" MD5="   " length="1600"/></msg>'
@@ -967,7 +975,8 @@ class WeChatImageTests(unittest.TestCase):
                         )
                     )
 
-            # 5c3. Drive-less rooted manifest source and oversized manifest (>MAX_MANIFEST_BYTES) fail closed
+            # 5c3. Drive-less rooted manifest source, large legitimate multi-thousand-table manifest (>1 MiB),
+            #      and oversized manifest (>MAX_MANIFEST_BYTES)
             (snap / "snapshot_manifest.json").write_text(
                 manifest_with_dbs(db, r"\Users\alice\db_storage"),
                 encoding="utf-8",
@@ -986,12 +995,29 @@ class WeChatImageTests(unittest.TestCase):
                         kvcomm_dir=str(kvcomm),
                     )
                 )
-            big_manifest = json.dumps({**base_manifest, "pad": "x" * (q.MAX_MANIFEST_BYTES + 1024)})
-            (snap / "snapshot_manifest.json").write_text(big_manifest, encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "超过大小上限"):
-                q.load_snapshot_manifest(snap)
-            with self.assertRaisesRegex(ValueError, "超过大小上限"):
-                img._collect_conversation_images(snap, "alice", local_id=1, limit=1)
+            large_tables = [
+                {
+                    "name": f"Msg_{i:032x}",
+                    "sql": (
+                        f"CREATE TABLE Msg_{i:032x}(local_id INTEGER,server_id INTEGER,"
+                        "real_sender_id INTEGER,create_time INTEGER,sort_seq INTEGER,"
+                        "local_type INTEGER,message_content TEXT,compress_content BLOB)"
+                    ),
+                }
+                for i in range(5000)
+            ]
+            large_manifest = json.loads(json.dumps(base_manifest))
+            large_manifest["databases"][0]["tables"] = large_tables
+            large_manifest_bytes = json.dumps(large_manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            self.assertGreater(len(large_manifest_bytes), 1 * 1024 * 1024)
+            (snap / "snapshot_manifest.json").write_bytes(large_manifest_bytes)
+            self.assertTrue(q.snapshot_status(snap)["complete"])
+            self.assertEqual(len(img._collect_conversation_images(snap, "alice", local_id=1, limit=1)[4]), 1)
+            with patch.object(q, "MAX_MANIFEST_BYTES", 128 * 1024):
+                with self.assertRaisesRegex(ValueError, "超过大小上限"):
+                    q.load_snapshot_manifest(snap)
+                with self.assertRaisesRegex(ValueError, "超过大小上限"):
+                    img._collect_conversation_images(snap, "alice", local_id=1, limit=1)
 
             # 5d. Disappearing snapshot db junction between collection and staging fails closed
             snap_j = root / "snap_junc_db"
@@ -1327,6 +1353,69 @@ class WeChatImageTests(unittest.TestCase):
             )
             self.assertEqual(res_corrupt_exact_md5["match_method"], "exact_md5")
             self.assertEqual(res_corrupt_exact_md5["bytes"], valid_1600_png)
+            # Truncated <16-byte nearer candidate also blocks weak substitution while exact_md5 still succeeds!
+            p_corrupt_near.write_bytes(b"\x07\x08V2\x08\x07\x00\x00\x00\x00\x00\x00")
+            os.utime(p_corrupt_near, (send_time, send_time))
+            for weak_meta in (None, {"length": 1600}):
+                with self.assertRaisesRegex(RuntimeError, "截断|校验失败|降级"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": weak_meta},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        kvcomm_dir=kvcomm,
+                    )
+            res_short_exact_md5 = img._locate_and_decrypt_message(
+                {**msg_tier2, "image_meta": {"md5": valid_1600_md5, "length": 1600}},
+                chat_hash,
+                account_dir,
+                self.aes,
+                [None],
+                kvcomm_dir=kvcomm,
+            )
+            self.assertEqual(res_short_exact_md5["match_method"], "exact_md5")
+            self.assertEqual(res_short_exact_md5["bytes"], valid_1600_png)
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5e3c. Intact near_h.dat + corrupt/truncated near.dat sibling blocks Tier 3 downgrade
+            #       to unrelated far_h.dat, while proven wrong-MD5 near.dat still allows far_h.dat!
+            near_hd_png = synthetic_png(2600, seed=93)
+            far_hd_png = synthetic_png(2600, seed=94)
+            p_nh = img_dir / "nhstem_h.dat"
+            p_nm = img_dir / "nhstem.dat"
+            p_fh = img_dir / "fhstem_h.dat"
+            p_nh.write_bytes(build_v2_or_v1_dat(self.aes, near_hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_fh.write_bytes(build_v2_or_v1_dat(self.aes, far_hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_nh, (send_time, send_time))
+            os.utime(p_fh, (send_time + 60, send_time + 60))
+            hd_tier3_meta = {"md5": "f" * 32, "length": 1600, "hd_length": 2600}
+            for bad_mid_bytes in (b"\x07\x08V2\x08\x07" + (b"\x00" * 45), b"\x07\x08V2\x08\x07\x00\x00\x00\x00\x00\x00"):
+                p_nm.write_bytes(bad_mid_bytes)
+                os.utime(p_nm, (send_time + 120, send_time + 120))
+                with self.assertRaisesRegex(RuntimeError, "截断|校验失败|降级"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": hd_tier3_meta},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        kvcomm_dir=kvcomm,
+                    )
+            # Proven wrong-MD5 intact near.dat (different message) still allows far_h.dat!
+            p_nm.write_bytes(build_v2_or_v1_dat(self.aes, synthetic_jpeg(1600, seed=95), magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_nm, (send_time + 120, send_time + 120))
+            res_proven_contra = img._locate_and_decrypt_message(
+                {**msg_tier2, "image_meta": hd_tier3_meta},
+                chat_hash,
+                account_dir,
+                self.aes,
+                [None],
+                kvcomm_dir=kvcomm,
+            )
+            self.assertEqual(res_proven_contra["match_method"], "exact_size")
+            self.assertEqual(res_proven_contra["bytes"], far_hd_png)
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
@@ -1795,6 +1884,22 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(32,3200,1,?,26,3,?,?)",
                     (send_time + 122, "\ufeff", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(35,3500,1,?,31,3,?,NULL)",
+                    (send_time + 122, '<msg xmlns:m="urn:test"><m:img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(36,3600,1,?,32,3,?,?)",
+                    (
+                        send_time + 122,
+                        '<msg xmlns:m="urn:test"><m:img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></msg>',
+                        f'<msg><img length="{len(mid_jpg)}"/></msg>',
+                    ),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(37,3700,1,?,33,3,?,NULL)",
+                    (send_time + 122, '<msg>&lt;img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/&gt;</msg>'),
+                )
                 # Mixed INTEGER/TEXT storage-class collision & image/text type collision on local_id
                 c.execute(
                     f"INSERT INTO {table} VALUES(33,3301,1,?,27,3,?,NULL)",
@@ -1827,7 +1932,7 @@ class WeChatImageTests(unittest.TestCase):
             _, _, _, _, quoted_cross_recs = img._collect_conversation_images(snap, "alice", local_id=25, limit=5)
             self.assertIsNone(quoted_cross_recs[0]["image_meta"])
             self.assertTrue(quoted_cross_recs[0]["meta_unresolved"])
-            for junk_lid in (26, 27, 29, 30, 31, 32):
+            for junk_lid in (26, 27, 29, 30, 31, 32, 35, 36, 37):
                 _, _, _, _, junk_recs = img._collect_conversation_images(snap, "alice", local_id=junk_lid, limit=5)
                 self.assertIsNone(junk_recs[0]["image_meta"])
                 self.assertTrue(junk_recs[0]["meta_unresolved"])

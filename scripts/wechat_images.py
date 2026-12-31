@@ -1088,7 +1088,9 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     if conflict:
         return None, True, True
     if not attrs:
-        return None, False, incomplete
+        # Non-empty XML with no recognized primary <img> attributes (e.g. namespaced
+        # <m:img/>, CDATA/escaped <img>, or unknown elements) fails closed as unresolved.
+        return None, True, True
 
     meta: dict[str, object] = {}
     md5_raw = attrs.get("md5")
@@ -2737,6 +2739,7 @@ def _gather_dat_files(
     truncated_flag: list[bool] | None = None,
     exclude_months: set[str] | None = None,
     target_send_time: int | None = None,
+    short_files: list[Path] | None = None,
 ) -> list[Path]:
     """Streaming, budget-bounded enumeration of usable ``.dat`` files via ``os.scandir``."""
     budget = budget_left if budget_left is not None else [MAX_ATTACH_SCAN_ENTRIES]
@@ -2819,15 +2822,17 @@ def _gather_dat_files(
                         if item_state in ("reparse", "error"):
                             truncated[0] = True
                         continue
-                    if st.st_size < 16:
-                        continue
                     try:
                         resolved_item = item.resolve()
                     except OSError:
                         truncated[0] = True
                         continue
                     if resolved_root in resolved_item.parents:
-                        files.append(item)
+                        if st.st_size < 16:
+                            if short_files is not None:
+                                short_files.append(item)
+                        else:
+                            files.append(item)
                     else:
                         truncated[0] = True
         except OSError:
@@ -2864,6 +2869,8 @@ def _locate_and_decrypt_message(
         except (OSError, OverflowError, ValueError):
             msg_calendar_ym = None
     initial_months = _month_candidates(send_time) if has_valid_send_time else []
+    month_short_files: list[Path] = []
+    other_short_files: list[Path] = []
     month_files = (
         _gather_dat_files(
             chat_attach_dir,
@@ -2871,6 +2878,7 @@ def _locate_and_decrypt_message(
             all_months=False,
             budget_left=scan_budget,
             truncated_flag=scan_truncated,
+            short_files=month_short_files,
         )
         if initial_months
         else []
@@ -2888,6 +2896,7 @@ def _locate_and_decrypt_message(
                 truncated_flag=scan_truncated,
                 exclude_months=set(initial_months),
                 target_send_time=send_time if has_valid_send_time else None,
+                short_files=other_short_files,
             )
         return other_months_cache
 
@@ -3012,7 +3021,7 @@ def _locate_and_decrypt_message(
         if mid_state in ("reparse", "error"):
             scan_truncated[0] = True
             return True, None
-        if mid_state != "file" or mid_st is None or mid_st.st_size < 16:
+        if mid_state != "file" or mid_st is None:
             return False, None
         try:
             if chat_attach_dir.resolve() not in mid_sibling.resolve().parents:
@@ -3021,6 +3030,8 @@ def _locate_and_decrypt_message(
         except OSError:
             scan_truncated[0] = True
             return True, None
+        if mid_st.st_size < 16:
+            return bool(target_md5), None
         if target_md5 or mid_len is not None or hevc_mid_len is not None:
             ev, hit_budget = _inspect_candidate(mid_sibling)
             if hit_budget or scan_truncated[0]:
@@ -3123,6 +3134,8 @@ def _locate_and_decrypt_message(
             if exact_mid is not None:
                 return exact_mid, "exact_md5"
             if contradicted:
+                if _stem_key(candidate) not in contradicted_stems:
+                    failed_shortlist.append((diff, _stem_key(candidate)))
                 continue
 
             if target_md5:
@@ -3166,9 +3179,17 @@ def _locate_and_decrypt_message(
             )
         winner_diff = eligible[0][0]
         winner_stem = eligible[0][1]
-        if any(fdiff <= winner_diff and fstem != winner_stem for fdiff, fstem in failed_shortlist):
+        short_conflict = False
+        for sp in month_short_files + other_short_files:
+            if _stem_key(sp) == winner_stem:
+                continue
+            sdiff = _safe_diff(sp)
+            if scan_truncated[0] or sdiff <= winner_diff:
+                short_conflict = True
+                break
+        if short_conflict or any(fdiff <= winner_diff and fstem != winner_stem for fdiff, fstem in failed_shortlist):
             raise RuntimeError(
-                f"消息 #{local_id} 存在时间更近或并列但解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
+                f"消息 #{local_id} 存在时间更近或并列但已截断或解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
             )
         winner_is_month = eligible[0][2]
         winner = eligible[0][3]
@@ -3267,9 +3288,17 @@ def _locate_and_decrypt_message(
                     )
                 prox_diff = prox_hits[0][0]
                 prox_stem = prox_hits[0][1]
-                if any(fdiff <= prox_diff and fstem != prox_stem for fdiff, fstem in prox_failed):
+                short_conflict = False
+                for sp in month_short_files:
+                    if _stem_key(sp) == prox_stem:
+                        continue
+                    sdiff = _safe_diff(sp)
+                    if scan_truncated[0] or sdiff <= prox_diff:
+                        short_conflict = True
+                        break
+                if short_conflict or any(fdiff <= prox_diff and fstem != prox_stem for fdiff, fstem in prox_failed):
                     raise RuntimeError(
-                        f"消息 #{local_id} 存在时间更近或并列但解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
+                        f"消息 #{local_id} 存在时间更近或并列但已截断或解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
                     )
                 prox_winner = prox_hits[0][2]
                 prox_same_month = bool(msg_calendar_ym is not None and prox_winner.parent.parent.name == msg_calendar_ym)

@@ -475,7 +475,12 @@ def snapshot(args):
         for required in ('contact', 'session', 'message'):
             (staging / 'db' / required).mkdir(parents=True, exist_ok=True)
         manifest.update(finished_at=now(), success=True, complete=True, wal_processed=True)
-        (staging / 'snapshot_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
+        if len(manifest_bytes) > 32 * 1024 * 1024:
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(manifest_bytes) > 32 * 1024 * 1024:
+            raise RuntimeError('snapshot_manifest.json 超过 32 MiB 上限，无法安全发布快照')
+        (staging / 'snapshot_manifest.json').write_bytes(manifest_bytes)
         # On Windows rename refuses a destination created by another process.
         staging.rename(out)
     except BaseException as error:
