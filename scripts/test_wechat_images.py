@@ -387,10 +387,14 @@ class WeChatImageTests(unittest.TestCase):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
         self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
-        # Duplicate identifying attributes: earlier empty "" never masks later whitespace-only "   "
+        # Duplicate identifying attributes on single <img> vs ambiguous multi-<img> elements (e.g. quoted <img>)
         dup_multi = '<msg><img md5="" length="1600"/><img md5="   "/></msg>'
         dup_single = '<msg><img md5="" MD5="   " length="1600"/></msg>'
-        self.assertEqual(img._extract_image_meta_with_status(dup_multi), ({"length": 1600}, False, True))
+        multi_quoted = '<msg><img length="1600"/><quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote></msg>'
+        multi_quoted_broken = '<msg>a & b<img length="1600"/><quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote></msg>'
+        self.assertEqual(img._extract_image_meta_with_status(dup_multi), (None, True, True))
+        self.assertEqual(img._extract_image_meta_with_status(multi_quoted), (None, True, True))
+        self.assertEqual(img._extract_image_meta_with_status(multi_quoted_broken), (None, True, True))
         self.assertEqual(img._extract_image_meta_with_status(dup_single), ({"length": 1600}, False, True))
         oversize_tag = '<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filler="' + ("x" * 16400) + '" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"'
         self.assertEqual(img._extract_image_meta_with_status(oversize_tag), (None, True, True))
@@ -817,6 +821,33 @@ class WeChatImageTests(unittest.TestCase):
                         )
                     )
 
+            # 5. If manifest original account root later becomes a junction to moved_account,
+            #    explicit --account-dir override MUST STILL protect moved_account from plaintext output!
+            moved_account = root / "moved_account"
+            moved_account.mkdir()
+            junc_orig = root / "junc_orig_account"
+            mk_orig_j = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_orig), str(moved_account)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(mk_orig_j.returncode, 0)
+            (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, junc_orig / "db_storage"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        local_id=1,
+                        list_only=False,
+                        dat=None,
+                        account_dir=str(account_b),
+                        out_dir=str(moved_account / "leaked_out"),
+                        kvcomm_dir=str(kvcomm),
+                    )
+                )
+
     def test_matching_integrity_budgets_ambiguity_ties_and_end_to_end_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -951,20 +982,21 @@ class WeChatImageTests(unittest.TestCase):
                 )
             p_decoy_t.unlink()
             p_real_t.unlink()
-            # Near month boundary (Dec 2): standalone November thumbnail MUST NOT match via exact_size
+            # Near month boundary (Dec 2): standalone November thumbnail MUST NOT match via exact_size OR timestamp fallback
             dec2_time = int(datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc).timestamp())
             p_nov_only = prev_dir / "nov_only_t.dat"
             p_nov_only.write_bytes(build_v2_or_v1_dat(self.aes, thumb_a, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             os.utime(p_nov_only, (dec2_time, dec2_time))
-            with self.assertRaisesRegex(RuntimeError, "未找到"):
-                img._locate_and_decrypt_message(
-                    {**msg_tier2, "send_time": dec2_time, "image_meta": {"thumb_length": len(thumb_a)}},
-                    chat_hash,
-                    account_dir,
-                    self.aes,
-                    [None],
-                    kvcomm_dir=kvcomm,
-                )
+            for dec2_meta in ({"thumb_length": len(thumb_a)}, None):
+                with self.assertRaisesRegex(RuntimeError, "未找到"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "send_time": dec2_time, "image_meta": dec2_meta},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        kvcomm_dir=kvcomm,
+                    )
             p_nov_only.unlink()
             prev_dir.rmdir()
             prev_dir.parent.rmdir()

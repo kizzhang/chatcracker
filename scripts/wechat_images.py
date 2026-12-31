@@ -756,12 +756,13 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     elements_seen = 0
     attrs_seen = 0
     open_tags: list[str] = []
+    root_started = False
     root_completed = False
     had_truncated_img = False
 
     while i < n:
         lt = body.find("<", i)
-        if root_completed:
+        if not root_started or root_completed:
             between = body[i : lt if lt >= 0 else n]
             if between.strip():
                 return {}, True, False
@@ -811,6 +812,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             return {}, True, False
         if root_completed:
             return {}, True, False
+        root_started = True
 
         name_m = _XML_ATTR_NAME_RE.match(body, i + 1)
         if not name_m:
@@ -828,7 +830,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
         is_img = tag_name == "img"
         if is_img:
             tags_seen += 1
-            if tags_seen > 16:
+            if tags_seen > 1:
                 return {}, True, False
 
         tag_start = i
@@ -945,7 +947,7 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool, boo
             _reject()
         if name.lower() == "img":
             state["imgs"] += 1
-            if state["imgs"] > 16:
+            if state["imgs"] > 1:
                 _reject()
             for k, v in elem_attrs.items():
                 if not _record_img_attr(attrs, k, v, malformed_ident):
@@ -1321,33 +1323,52 @@ def _account_root_lexical(path: Path) -> Path:
     return norm
 
 
-def _manifest_account_root_for_protection(decrypted_dir: Path) -> Path | None:
-    """Lexically derive a local account root from manifest ``source`` for output isolation.
+def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
+    """Derive local account root(s) from manifest ``source`` for output isolation.
 
     Handles canonical local ``\\\\?\\X:\\...`` prefixes, deleted ``db_storage``,
-    or a junctioned ``db_storage`` leaf without probing remote/UNC paths.
+    and junctioned account roots (protecting the resolved local target too).
+    Fails closed (raises ``ValueError``) if a recorded manifest ``source`` cannot
+    be safely verified before plaintext output creation.
     """
     manifest_path = decrypted_dir / "snapshot_manifest.json"
     if not manifest_path.is_file():
-        return None
+        return []
     try:
         manifest = json.loads(manifest_path.read_text("utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取快照清单中的源账号信息，已拒绝输出明文") from exc
     source = manifest.get("source")
-    if not isinstance(source, str) or not source:
-        return None
+    if source is None or source == "":
+        return []
+    if not isinstance(source, str):
+        raise ValueError("快照清单中的源目录字段无效，已拒绝输出明文")
     canon = wc._canonical_local_path(Path(source))
     if (
         not os.path.isabs(str(canon))
         or wc._is_unsupported_output_namespace(canon)
         or not wc._is_local_drive_path(canon)
     ):
-        return None
+        raise ValueError("快照清单中的源目录路径不受支持或无法验证，已拒绝输出明文")
     account_root = _account_root_lexical(canon)
-    if _has_reparse_or_unverifiable(account_root):
-        return None
-    return account_root
+    if not wc._has_reparse_component(account_root):
+        return [account_root]
+    try:
+        resolved_root = wc._canonical_local_path(account_root.resolve(strict=True))
+    except OSError as exc:
+        raise ValueError(
+            "快照清单中的原账号目录已被重定向为不可访问的重解析点，无法确认输出隔离，已拒绝输出明文"
+        ) from exc
+    if (
+        not os.path.isabs(str(resolved_root))
+        or wc._is_unsupported_output_namespace(resolved_root)
+        or not wc._is_local_drive_path(resolved_root)
+        or wc._has_reparse_component(resolved_root)
+    ):
+        raise ValueError(
+            "快照清单中的原账号目录重定向目标不受支持或不可验证，已拒绝输出明文"
+        )
+    return [account_root, resolved_root]
 
 
 def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
@@ -2650,6 +2671,12 @@ def _locate_and_decrypt_message(
     chat_attach_dir = account_dir / "msg" / "attach" / chat_hash
     scan_budget = [MAX_ATTACH_SCAN_ENTRIES]
     scan_truncated = [False]
+    msg_calendar_ym: str | None = None
+    if has_valid_send_time:
+        try:
+            msg_calendar_ym = datetime.fromtimestamp(send_time, timezone.utc).astimezone().strftime("%Y-%m")
+        except (OSError, OverflowError, ValueError):
+            msg_calendar_ym = None
     initial_months = _month_candidates(send_time) if has_valid_send_time else []
     month_files = (
         _gather_dat_files(
@@ -2872,12 +2899,6 @@ def _locate_and_decrypt_message(
         # requiring bounded temporal proximity (<= 7d) and checking the candidate's
         # actual YYYY-MM folder against the message's local calendar month to prohibit
         # standalone cross-month thumbnail selection even near month boundaries.
-        msg_calendar_ym: str | None = None
-        if has_valid_send_time:
-            try:
-                msg_calendar_ym = datetime.fromtimestamp(send_time, timezone.utc).astimezone().strftime("%Y-%m")
-            except (OSError, OverflowError, ValueError):
-                msg_calendar_ym = None
         shortlist: list[tuple[float, str, bool, Path]] = []
         for pool in (month_pool, other_pool):
             for p in pool:
@@ -3048,8 +3069,11 @@ def _locate_and_decrypt_message(
                     raise RuntimeError(
                         f"消息 #{local_id} 存在多个相同时间戳的本地图片候选且缺少元数据，无法安全消歧。"
                     )
-                matched_file = prox_hits[0][2]
-                match_method = f"timestamp_proximity_{int(prox_hits[0][0])}s"
+                prox_winner = prox_hits[0][2]
+                prox_same_month = bool(msg_calendar_ym is not None and prox_winner.parent.parent.name == msg_calendar_ym)
+                if not (not prox_same_month and _dat_variant_kind(prox_winner.name) == "thumb"):
+                    matched_file = prox_winner
+                    match_method = f"timestamp_proximity_{int(prox_hits[0][0])}s"
         if matched_file is None:
             closest_val = min(_safe_diff(p, track_error=False) for p in month_files)
             if math.isfinite(closest_val):
@@ -3498,17 +3522,18 @@ def dispatch(args) -> int:
     if not records:
         raise RuntimeError(f"会话 {resolved_name} 中未找到匹配的图片消息")
 
-    protected_manifest_account = _manifest_account_root_for_protection(directory)
+    protected_manifest_accounts = _manifest_account_roots_for_protection(directory)
     out_dir = Path(out_dir_arg)
     protected_roots: list[Path] = [directory]
     snap_db_dir = directory / "db"
-    if snap_db_dir.exists():
+    snap_db_state, _ = _lstat_path_state(snap_db_dir)
+    if snap_db_state != "missing":
         protected_roots.append(snap_db_dir)
         try:
-            protected_roots.append(snap_db_dir.resolve())
-        except OSError:
-            pass
-    for root in (protected_manifest_account, inferred_account, explicit_account):
+            protected_roots.append(wc._canonical_local_path(snap_db_dir.resolve(strict=True)))
+        except OSError as exc:
+            raise ValueError("无法验证快照 db 目录的实际路径，已拒绝输出明文") from exc
+    for root in (*protected_manifest_accounts, inferred_account, explicit_account):
         if root is not None:
             protected_roots.append(root)
     _assert_safe_image_out_dir(protected_roots, out_dir)
