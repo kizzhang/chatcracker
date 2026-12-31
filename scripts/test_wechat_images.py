@@ -242,10 +242,20 @@ class WeChatImageTests(unittest.TestCase):
         webp_empty_anmf = b"RIFF" + struct.pack("<I", 38) + b"WEBP" + b"ANMF" + struct.pack("<I", 26) + bytes(26)
         # (i) 1920x1080 24-bit uncompressed BMP declaring only 1 byte of pixel data
         bmp_tiny_pixels = b"BM" + struct.pack("<III", 55, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 24, 0, 1, 0, 0, 0, 0) + b"\x00"
+        # (j) JPEG with valid first scan followed by empty second SOS (restart/fill only)
+        jpg_second_scan_empty = b"\xff\xd8" + sof0 + sos + b"\x11\x22\x33\x44" + sos + b"\xff\xd0\xff\xff\xd9"
+        # (k) WebP with valid first ANMF frame followed by empty second ANMF frame
+        anmf_good_payload = bytes(16) + b"VP8 " + struct.pack("<I", 10) + bytes(10)
+        anmf_empty_payload = bytes(26)
+        anmf_chunks = b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload + b"ANMF" + struct.pack("<I", len(anmf_empty_payload)) + anmf_empty_payload
+        webp_second_anmf_empty = b"RIFF" + struct.pack("<I", 4 + len(anmf_chunks)) + b"WEBP" + anmf_chunks
+        # (l) 1920x1080 32-bit BI_BITFIELDS (compression=3) BMP with masks and only 1 byte of pixel data
+        bmp_bitfields_tiny = b"BM" + struct.pack("<III", 67, 0, 66) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 32, 3, 1, 0, 0, 0, 0) + struct.pack("<III", 0xFF0000, 0xFF00, 0xFF) + b"\x00"
 
         for bad in (
             bytes(bad_png), jpg_empty_scan, gif_empty_img, webp_vp8x_only,
             bmp_bad_off, wxgf_bare, jpg_restart_only, webp_empty_anmf, bmp_tiny_pixels,
+            jpg_second_scan_empty, webp_second_anmf_empty, bmp_bitfields_tiny,
         ):
             with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
                 img.decrypt_dat_bytes(bad, self.aes, [None])
@@ -689,7 +699,31 @@ class WeChatImageTests(unittest.TestCase):
             self.assertEqual(res_tight["bytes"], mid_jpg)
             p_tight.unlink()
 
-            # 5e. Sibling promotion MUST revalidate original matched_file (reject if original vanishes/changes)
+            # 5e. Sibling promotion MUST NOT replace exact_md5 file with different-digest _h.dat when hd_length is absent
+            p_red = img_dir / "nondist01.dat"
+            p_blue_hd = img_dir / "nondist01_h.dat"
+            blue_same_len = synthetic_jpeg(len(mid_jpg), seed=91)
+            p_red.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_blue_hd.write_bytes(build_v2_or_v1_dat(self.aes, blue_same_len, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_red, (send_time, send_time))
+            os.utime(p_blue_hd, (send_time, send_time))
+            msg_no_hd_len = {**msg_tier2, "image_meta": {"md5": mid_md5, "length": len(mid_jpg)}}
+            res_keep_md5 = img._locate_and_decrypt_message(msg_no_hd_len, chat_hash, account_dir, self.aes, [None], prefer="best", kvcomm_dir=kvcomm)
+            self.assertEqual(res_keep_md5["variant"], "mid")
+            self.assertEqual(res_keep_md5["bytes"], mid_jpg)
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5f. Standalone HD size match from another year (347d earlier) must be rejected
+            old_hd = old_dir / "oldyear_h.dat"
+            old_hd.write_bytes(build_v2_or_v1_dat(self.aes, hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(old_hd, (send_time - 347 * 86400, send_time - 347 * 86400))
+            msg_old_hd = {**msg_tier2, "image_meta": {"md5": "b" * 32, "length": len(mid_jpg), "hd_length": len(hd_png)}}
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                img._locate_and_decrypt_message(msg_old_hd, chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+            old_hd.unlink()
+
+            # 5g. Sibling promotion MUST revalidate original matched_file (reject if original vanishes/changes)
             p_orig = img_dir / "prom01.dat"
             p_orig_hd = img_dir / "prom01_h.dat"
             p_orig.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
@@ -804,6 +838,26 @@ class WeChatImageTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
             self.assertEqual(len(list(out_part.iterdir())), 1)
+
+            # 7. Dual-column metadata merge (partial message_content + zstd compress_content md5)
+            #    AND unresolved binary primary + placeholder compress_content preserves meta_unresolved!
+            from compression import zstd
+            with writable(db / "message/message_0.db") as c:
+                c.execute(
+                    f"INSERT INTO {table} VALUES(9,900,1,?,2,3,?,?)",
+                    (send_time + 10, f'<msg><img length="{len(mid_jpg)}"/></msg>', zstd.compress(xml.encode("utf-8"))),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(10,1000,1,?,3,3,?,?)",
+                    (send_time + 20, b"\xff\xfe\xfd", "[image]"),
+                )
+            _, _, _, _, merged_recs = img._collect_conversation_images(snap, "alice", local_id=9, limit=5)
+            self.assertEqual(merged_recs[0]["image_meta"]["md5"], mid_md5)
+            self.assertFalse(merged_recs[0]["meta_unresolved"])
+            _, _, _, _, unres_recs = img._collect_conversation_images(snap, "alice", local_id=10, limit=5)
+            self.assertIsNone(unres_recs[0]["image_meta"])
+            self.assertTrue(unres_recs[0]["meta_unresolved"])
+            self.assertIn("binary_unresolved", unres_recs[0]["parse_status"])
 
     def test_wecom_image_command_reports_unsupported(self) -> None:
         with self.assertRaises(NotImplementedError):
