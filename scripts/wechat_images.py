@@ -785,7 +785,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             close_m = _XML_ATTR_NAME_RE.match(body, i + 2)
             if not close_m:
                 return {}, True, False
-            close_name = close_m.group(0).lower()
+            close_name = close_m.group(0)
             j = close_m.end()
             while j < n and body[j].isspace():
                 j += 1
@@ -802,7 +802,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
         name_m = _XML_ATTR_NAME_RE.match(body, i + 1)
         if not name_m:
             return {}, True, False
-        tag_name = name_m.group(0).lower()
+        raw_tag_name = name_m.group(0)
+        tag_name = raw_tag_name.lower()
         i = name_m.end()
         if i < n and not (body[i].isspace() or body[i] in (">", "/")):
             return {}, True, False
@@ -888,7 +889,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
                 return {}, True, False
             had_truncated_img = True
         elif not self_closing:
-            open_tags.append(tag_name)
+            open_tags.append(raw_tag_name)
         if is_img:
             for k, v in tag_attrs.items():
                 if not _record_img_attr(attrs, k, v, malformed_ident):
@@ -1023,19 +1024,20 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         return None, False, False
     if len(raw_text) > MAX_IMAGE_XML_CHARS:
         return None, True, True
-    body = raw_text.lstrip("\ufeff")
+    body = raw_text.lstrip("\ufeff \t\r\n")
     if not body:
         return None, False, False
     upper_raw = body.upper()
     if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
-    if not body.lstrip().startswith("<") and ":\n" in body:
-        head, tail = body.split(":\n", 1)
-        tail_clean = tail.lstrip("\ufeff")
-        if head.strip() and "<" not in head and "\n" not in head and tail_clean.lstrip().startswith("<"):
-            body = tail_clean
+    if not body.startswith("<"):
+        prefix_m = re.match(r"^[^\r\n<]+:\r?\n", body)
+        if prefix_m:
+            tail_clean = body[prefix_m.end() :].lstrip("\ufeff \t\r\n")
+            if tail_clean.startswith("<"):
+                body = tail_clean
     has_img_hint = "<img" in body.lower()
-    looks_like_xml = body.lstrip().startswith("<")
+    looks_like_xml = body.startswith("<")
     if not has_img_hint and not looks_like_xml:
         return None, False, False
     start = body.find("<")
@@ -2169,6 +2171,63 @@ def _sql_byte_len_expr(col: str) -> str:
     return f"length(CAST({col} AS BLOB))"
 
 
+def _sql_bounded_id_expr(col: str, max_chars: int = 512, max_bytes: int = 1024) -> str:
+    """SQLite projection returning ``col`` only when type and byte/char size are bounded."""
+    bexpr = _sql_byte_len_expr(col)
+    return (
+        f"CASE WHEN (typeof({col})='text' AND length({col})<={max_chars} AND {bexpr}<={max_bytes}) "
+        f"OR (typeof({col})='blob' AND length({col})<={max_bytes}) THEN {col} ELSE NULL END"
+    )
+
+
+def _resolve_username_by_hash_bounded(root: Path, chat_hash: str) -> str:
+    """Locate the username matching ``chat_hash`` without materializing oversized DB cells."""
+    user_expr = _sql_bounded_id_expr("username")
+    with closing(backend.ro_open(root / "contact/contact.db")) as conn:
+        for (raw_u,) in conn.execute(f"SELECT {user_expr} FROM contact"):
+            if raw_u and hashlib.md5(queries.username_key(raw_u)).hexdigest() == chat_hash:
+                return queries.as_text(raw_u)
+    with closing(backend.ro_open(root / "session/session.db")) as conn:
+        for (raw_u,) in conn.execute(f"SELECT {user_expr} FROM SessionTable"):
+            if raw_u and hashlib.md5(queries.username_key(raw_u)).hexdigest() == chat_hash:
+                return queries.as_text(raw_u)
+    n2i_expr = _sql_bounded_id_expr("user_name")
+    for shard in queries.shards(root):
+        with closing(backend.ro_open(shard)) as conn:
+            for (raw_u,) in conn.execute(f"SELECT {n2i_expr} FROM Name2Id"):
+                if raw_u and hashlib.md5(queries.username_key(raw_u)).hexdigest() == chat_hash:
+                    return queries.as_text(raw_u)
+    return ""
+
+
+def _lookup_contact_names_bounded(root: Path, usernames: set[str]) -> dict[str, str]:
+    """Fetch bounded display names ONLY for the selected conversation and sender usernames."""
+    targets = sorted(u for u in usernames if u)
+    if not targets:
+        return {}
+    names: dict[str, str] = {}
+    u_expr = _sql_bounded_id_expr("username")
+    n_expr = _sql_bounded_id_expr("nick_name")
+    r_expr = _sql_bounded_id_expr("remark")
+    with closing(backend.ro_open(root / "contact/contact.db")) as conn:
+        for offset in range(0, len(targets), 400):
+            batch = targets[offset : offset + 400]
+            placeholders = ",".join("?" for _ in batch)
+            sql = (
+                f"SELECT {u_expr},{n_expr},{r_expr} FROM contact "
+                f"WHERE typeof(username)='text' AND username IN ({placeholders})"
+            )
+            for raw_u, raw_nick, raw_remark in conn.execute(sql, batch):
+                if raw_u:
+                    u_text = queries.as_text(raw_u)
+                    names[u_text] = (
+                        (queries.as_text(raw_remark) if raw_remark else "")
+                        or (queries.as_text(raw_nick) if raw_nick else "")
+                        or u_text
+                    )
+    return names
+
+
 def _collect_conversation_images(
     directory: Path,
     conversation: str,
@@ -2181,18 +2240,13 @@ def _collect_conversation_images(
 ) -> tuple[dict[str, object], str, str, str, list[dict[str, object]]]:
     status = queries.snapshot_status(directory)
     root = queries.db_root(directory)
-    names, hashes = queries.identities(root)
     if since is not None and until is not None and since > until:
         raise ValueError("--since 不能大于 --until")
 
-    chat_hash = (
-        conversation
-        if re.fullmatch(r"[a-f0-9]{32}", conversation)
-        else hashlib.md5(conversation.encode("utf-8")).hexdigest()
-    )
-    resolved_user = hashes.get(chat_hash, "")
-    resolved_cid = resolved_user or (conversation if not re.fullmatch(r"[a-f0-9]{32}", conversation) else chat_hash)
-    resolved_name = names.get(resolved_user, resolved_cid)
+    is_raw_hash = bool(re.fullmatch(r"[a-f0-9]{32}", conversation))
+    chat_hash = conversation if is_raw_hash else hashlib.md5(conversation.encode("utf-8")).hexdigest()
+    resolved_user = _resolve_username_by_hash_bounded(root, chat_hash) if is_raw_hash else conversation
+    resolved_cid = resolved_user or chat_hash
     target_table = "Msg_" + chat_hash
 
     heap: list[tuple] = []
@@ -2272,19 +2326,24 @@ def _collect_conversation_images(
     max_blob_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
     msg_bytes = _sql_byte_len_expr("message_content")
     comp_bytes = _sql_byte_len_expr("compress_content")
-    uname_bytes = _sql_byte_len_expr("user_name")
+    n2i_expr = _sql_bounded_id_expr("user_name")
     record_by_key: dict[tuple[str, int], dict[str, object]] = {}
+    selected_senders: set[str] = set()
     for shard, entries in winners_by_shard.items():
         with closing(backend.ro_open(shard)) as conn:
-            sender_map = {
-                row[0]: queries.as_text(row[1])
-                for row in conn.execute(
-                    "SELECT rowid,"
-                    f"CASE WHEN (typeof(user_name)='text' AND length(user_name)<=512 AND {uname_bytes}<=1024) "
-                    "OR (typeof(user_name)='blob' AND length(user_name)<=1024) THEN user_name ELSE '' END "
-                    "FROM Name2Id"
-                )
-            }
+            sender_map: dict[int, str] = {}
+            needed_rids = sorted({e[5] for e in entries if isinstance(e[5], int)})
+            for offset in range(0, len(needed_rids), 400):
+                batch_rids = needed_rids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in batch_rids)
+                for rid_val, raw_uname in conn.execute(
+                    f"SELECT rowid,{n2i_expr} FROM Name2Id WHERE rowid IN ({placeholders})",
+                    batch_rids,
+                ):
+                    if raw_uname:
+                        uname_txt = queries.as_text(raw_uname)
+                        sender_map[rid_val] = uname_txt
+                        selected_senders.add(uname_txt)
             # Enforce BOTH char and exact byte limits inside SQLite BEFORE materializing
             # TEXT/BLOB values in Python (handles embedded NULs and invalid UTF-8 continuations).
             msg_over_expr = (
@@ -2398,9 +2457,9 @@ def _collect_conversation_images(
                     "local_id": row_local_id,
                     "server_id": server_id,
                     "conversation_id": resolved_cid,
-                    "conversation_name": resolved_name,
+                    "conversation_name": resolved_cid,
                     "sender_id": sender,
-                    "sender_name": names.get(sender, sender),
+                    "sender_name": sender,
                     "send_time": create_time,
                     "send_time_iso_utc": wc._timestamp_to_utc_iso(create_time),
                     "parse_status": parse_status,
@@ -2410,7 +2469,18 @@ def _collect_conversation_images(
                     "source_table": target_table,
                 }
 
-    records = [record_by_key[(entry[0].name, entry[1])] for entry in selected_winners]
+    needed_names = set(selected_senders)
+    if resolved_user:
+        needed_names.add(resolved_user)
+    names = _lookup_contact_names_bounded(root, needed_names)
+    resolved_name = names.get(resolved_user, resolved_cid)
+    records: list[dict[str, object]] = []
+    for entry in selected_winners:
+        rec = record_by_key[(entry[0].name, entry[1])]
+        rec["conversation_name"] = resolved_name
+        s_id = str(rec["sender_id"])
+        rec["sender_name"] = names.get(s_id, s_id)
+        records.append(rec)
     return status, chat_hash, resolved_cid, resolved_name, records
 
 
@@ -2770,28 +2840,26 @@ def _locate_and_decrypt_message(
         if not _has_any_size_meta() or meta_unresolved or budget_exhausted or scan_truncated[0]:
             return None, ""
         # Evaluate eligible size candidates across both month and cross-month pools
-        # together so equal-timestamp ties across months are never hidden, while
-        # requiring bounded temporal proximity (<= 7d) for standalone size-only
-        # matches (unrestricted cross-year recovery remains reserved for exact_md5).
-        shortlist: list[tuple[float, str, Path]] = []
+        # together (including temporally eligible cross-month thumbnails for ambiguity
+        # detection/veto) so equal-timestamp ties across months are never hidden, while
+        # requiring bounded temporal proximity (<= 7d) and refusing standalone cross-month
+        # thumbnail selection.
+        shortlist: list[tuple[float, str, bool, Path]] = []
         for is_month, pool in ((True, month_pool), (False, other_pool)):
             for p in pool:
-                kind = _dat_variant_kind(p.name)
-                if kind == "thumb" and not is_month:
-                    continue
                 diff = _safe_diff(p)
                 if diff > EXACT_SIZE_MAX_SKEW_SECONDS:
                     continue
                 exp = _expected_sizes(p.name)
                 if exp and (peek_dat_payload_sizes(p, error_flag=scan_truncated) & exp):
-                    shortlist.append((diff, p.name.casefold(), p))
+                    shortlist.append((diff, p.name.casefold(), is_month, p))
         if scan_truncated[0]:
             return None, ""
         shortlist.sort(key=lambda item: (item[0], item[1]))
 
-        eligible: list[tuple[float, tuple[str, str], Path]] = []
+        eligible: list[tuple[float, tuple[str, str], bool, Path]] = []
         best_diff: float | None = None
-        for diff, _, candidate in shortlist:
+        for diff, _, is_month, candidate in shortlist:
             if best_diff is not None and diff > best_diff:
                 break
             kind = _dat_variant_kind(candidate.name)
@@ -2841,7 +2909,7 @@ def _locate_and_decrypt_message(
                 if not (distinct_hd or distinct_hevc or distinct_thumb):
                     continue
 
-            eligible.append((diff, _stem_key(candidate), candidate))
+            eligible.append((diff, _stem_key(candidate), is_month, candidate))
             if best_diff is None:
                 best_diff = diff
 
@@ -2852,7 +2920,11 @@ def _locate_and_decrypt_message(
             raise RuntimeError(
                 f"消息 #{local_id} 存在多个同尺寸且时间戳并列的本地图片候选，无法安全消歧；请使用 --dat 直接指定文件。"
             )
-        return eligible[0][2], "exact_size"
+        winner_is_month = eligible[0][2]
+        winner = eligible[0][3]
+        if not winner_is_month and _dat_variant_kind(winner.name) == "thumb":
+            return None, ""
+        return winner, "exact_size"
 
     meta_unresolved = bool(msg.get("meta_unresolved"))
     matched_file: Path | None = None

@@ -370,13 +370,17 @@ class WeChatImageTests(unittest.TestCase):
         self.assertEqual(img._extract_image_meta_with_status(comment_unclosed_img), (None, True, True))
         parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'>a & b<img length="1600"/></parent>'
         self.assertEqual(img._extract_image_meta_with_status(parent_attr_fake), ({"length": 1600}, False, False))
-        # Truncated XML with BOM / sender-prefixed BOM / unclosed parent / mismatched closing tag fails closed
+        # Truncated XML with BOM / CRLF / spaced BOM / unclosed parent / mismatched or case-mismatched closing tag fails closed
         for bad_xml in (
             "\ufeff<msg><im",
+            "  \ufeff<msg><im",
             "bob:\n\ufeff<msg><im",
+            "bob:\r\n\ufeff<msg><im",
+            "bob:\n \ufeff<msg><im",
             "<msg>",
             "<msg><x/>",
             '<msg><img length="2048"/></wrong>',
+            '<msg><img length="2048"/></MSG>',
         ):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
@@ -901,7 +905,8 @@ class WeChatImageTests(unittest.TestCase):
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
-            # 5c. Standalone thumbnail from another year must NOT match via exact_size
+            # 5c. Standalone thumbnail from another year must NOT match via exact_size,
+            #     AND equal-size/equal-time cross-month thumbnail vetoes in-month ambiguity!
             old_dir = account_dir / "msg" / "attach" / chat_hash / "2024-01" / "Img"
             old_dir.mkdir(parents=True)
             old_thumb = old_dir / "oldyear_t.dat"
@@ -910,6 +915,30 @@ class WeChatImageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "未找到"):
                 img._locate_and_decrypt_message(msg_case, chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
             old_thumb.unlink()
+
+            prev_dir = account_dir / "msg" / "attach" / chat_hash / "2026-11" / "Img"
+            prev_dir.mkdir(parents=True)
+            thumb_a = synthetic_png(520, seed=61)
+            thumb_b = synthetic_png(520, seed=62)
+            p_decoy_t = img_dir / "decoy_t.dat"
+            p_real_t = prev_dir / "real_t.dat"
+            p_decoy_t.write_bytes(build_v2_or_v1_dat(self.aes, thumb_a, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_real_t.write_bytes(build_v2_or_v1_dat(self.aes, thumb_b, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_decoy_t, (send_time, send_time))
+            os.utime(p_real_t, (send_time, send_time))
+            with self.assertRaisesRegex(RuntimeError, "并列|消歧"):
+                img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": {"thumb_length": len(thumb_a)}},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    kvcomm_dir=kvcomm,
+                )
+            p_decoy_t.unlink()
+            p_real_t.unlink()
+            prev_dir.rmdir()
+            prev_dir.parent.rmdir()
 
             # 5d. Verified exact_md5 match succeeds with O(1) sibling lookup even when scan budget is exhausted
             p_tight = img_dir / "tight01.dat"
@@ -1423,12 +1452,18 @@ class WeChatImageTests(unittest.TestCase):
             p_decoy_t.unlink()
             p_decoy_m.unlink()
 
-            # 8. Oversized SQLite blobs, NUL-prefixed TEXT, and oversized identity/ordering columns
-            #    are enforced inside SQLite (zero Python materialization); --since excludes non-int timestamps
+            # 8. Oversized SQLite blobs, NUL-prefixed TEXT, oversized identity/ordering columns,
+            #    and oversized Name2Id/contact/SessionTable entries are bounded inside SQLite;
+            #    --since excludes non-int timestamps
             import tracemalloc
             big_blob = b"Z" * (4 * 1024 * 1024)
             nul_big_text = "\x00" + ("A" * (4 * 1024 * 1024))
+            with writable(db / "contact/contact.db") as c:
+                c.execute("INSERT INTO contact VALUES(?,?,?)", (big_blob, big_blob, big_blob))
+            with writable(db / "session/session.db") as c:
+                c.execute("INSERT INTO SessionTable VALUES(?)", (big_blob,))
             with writable(db / "message/message_0.db") as c:
+                c.execute("INSERT INTO Name2Id VALUES(?)", (big_blob,))
                 c.execute(
                     f"INSERT INTO {table} VALUES(19,1900,1,?,12,3,?,?)",
                     (send_time + 200, big_blob, big_blob),
@@ -1445,19 +1480,35 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(22,2200,1,?,15,3,?,NULL)",
                     (b"bad", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(23,2300,1,?,16,3,?,NULL)",
+                    (send_time + 220, "bob:\r\n\ufeff<msg><im"),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(24,2400,1,?,17,3,?,NULL)",
+                    (send_time + 230, '<msg><img length="2048"/></MSG>'),
+                )
             tracemalloc.start()
             try:
                 _, _, _, _, big_recs = img._collect_conversation_images(snap, "alice", local_id=19, limit=1)
                 _, _, _, _, nul_recs = img._collect_conversation_images(snap, "alice", local_id=21, limit=1)
+                _, _, _, _, hash_recs = img._collect_conversation_images(snap, chat_hash, local_id=19, limit=1)
                 _, peak_sql_blob = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
             self.assertLess(peak_sql_blob, 2 * 1024 * 1024)
+            self.assertEqual(hash_recs[0]["conversation_id"], "alice")
+            self.assertEqual(hash_recs[0]["conversation_name"], "Alice Remark")
             self.assertTrue(big_recs[0]["meta_unresolved"])
             self.assertIn("oversized_unresolved", big_recs[0]["parse_status"])
             self.assertTrue(nul_recs[0]["meta_unresolved"])
             self.assertIsNone(nul_recs[0]["server_id"])
             self.assertIn("oversized_unresolved", nul_recs[0]["parse_status"])
+
+            # Collector-to-matcher check for CRLF BOM truncated XML & case-mismatched </MSG>
+            for lid in (23, 24):
+                _, _, _, _, bad_recs = img._collect_conversation_images(snap, "alice", local_id=lid, limit=1)
+                self.assertTrue(bad_recs[0]["meta_unresolved"])
 
             # --since strictly excludes TEXT/BLOB invalid create_time rows
             _, _, _, _, since_recs = img._collect_conversation_images(snap, "alice", since=send_time + 500, limit=10)
@@ -1466,7 +1517,7 @@ class WeChatImageTests(unittest.TestCase):
             # Mixed int/'bad' create_time across conversation does not raise TypeError;
             # invalid-timestamp row refuses weak exact_size fallback
             _, _, _, _, top_recs = img._collect_conversation_images(snap, "alice", limit=1)
-            self.assertEqual(top_recs[0]["local_id"], 21)
+            self.assertEqual(top_recs[0]["local_id"], 24)
             _, _, _, _, bad_ts_recs = img._collect_conversation_images(snap, "alice", local_id=20, limit=1)
             self.assertIsNone(bad_ts_recs[0]["send_time"])
             with self.assertRaisesRegex(RuntimeError, "缺少有效时间戳"):
