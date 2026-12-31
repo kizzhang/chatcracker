@@ -397,6 +397,11 @@ class WeChatImageTests(unittest.TestCase):
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600">',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"',
             'md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+            ' ',
+            '\ufeff',
+            '   \r\n\ufeff  ',
+            '[a][b]',
+            '[\x00]',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" url="http:\n<msg><img length="800"/></msg>',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><quote><img length="1600"/></quote>',
             '<![CDATA[junk]]><msg><img length="800"/></msg>',
@@ -962,6 +967,32 @@ class WeChatImageTests(unittest.TestCase):
                         )
                     )
 
+            # 5c3. Drive-less rooted manifest source and oversized manifest (>MAX_MANIFEST_BYTES) fail closed
+            (snap / "snapshot_manifest.json").write_text(
+                manifest_with_dbs(db, r"\Users\alice\db_storage"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "源目录路径"):
+                q.dispatch(
+                    Namespace(
+                        command="image",
+                        decrypted_dir=str(snap),
+                        conversation_id="alice",
+                        local_id=1,
+                        list_only=False,
+                        dat=None,
+                        account_dir=str(account_b),
+                        out_dir=str(root / "driveless_out"),
+                        kvcomm_dir=str(kvcomm),
+                    )
+                )
+            big_manifest = json.dumps({**base_manifest, "pad": "x" * (q.MAX_MANIFEST_BYTES + 1024)})
+            (snap / "snapshot_manifest.json").write_text(big_manifest, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "超过大小上限"):
+                q.load_snapshot_manifest(snap)
+            with self.assertRaisesRegex(ValueError, "超过大小上限"):
+                img._collect_conversation_images(snap, "alice", local_id=1, limit=1)
+
             # 5d. Disappearing snapshot db junction between collection and staging fails closed
             snap_j = root / "snap_junc_db"
             snap_j.mkdir()
@@ -1256,6 +1287,46 @@ class WeChatImageTests(unittest.TestCase):
                     prefer="best",
                     kvcomm_dir=kvcomm,
                 )
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5e3b. Corrupt nearer candidate blocks weak exact_size & timestamp substitution
+            #       with a more distant unrelated valid image, while exact_md5 still succeeds!
+            valid_1600_png = synthetic_png(1600, seed=77)
+            valid_1600_md5 = hashlib.md5(valid_1600_png).hexdigest()
+            corrupt_1600_png = bytearray(synthetic_png(1600, seed=78))
+            corrupt_idat = corrupt_1600_png.find(b"IDAT")
+            corrupt_1600_png[corrupt_idat + 4] ^= 0xFF
+            p_corrupt_near = img_dir / "near_corrupt.dat"
+            p_other_far = img_dir / "far_unrelated.dat"
+            p_corrupt_near.write_bytes(
+                build_v2_or_v1_dat(self.aes, bytes(corrupt_1600_png), magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
+            )
+            p_other_far.write_bytes(
+                build_v2_or_v1_dat(self.aes, valid_1600_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor)
+            )
+            os.utime(p_corrupt_near, (send_time, send_time))
+            os.utime(p_other_far, (send_time + 60, send_time + 60))
+            for weak_meta in (None, {"length": 1600}):
+                with self.assertRaisesRegex(RuntimeError, "校验失败|降级"):
+                    img._locate_and_decrypt_message(
+                        {**msg_tier2, "image_meta": weak_meta},
+                        chat_hash,
+                        account_dir,
+                        self.aes,
+                        [None],
+                        kvcomm_dir=kvcomm,
+                    )
+            res_corrupt_exact_md5 = img._locate_and_decrypt_message(
+                {**msg_tier2, "image_meta": {"md5": valid_1600_md5, "length": 1600}},
+                chat_hash,
+                account_dir,
+                self.aes,
+                [None],
+                kvcomm_dir=kvcomm,
+            )
+            self.assertEqual(res_corrupt_exact_md5["match_method"], "exact_md5")
+            self.assertEqual(res_corrupt_exact_md5["bytes"], valid_1600_png)
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
@@ -1716,6 +1787,31 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(30,3000,1,?,24,3,?,?)",
                     (send_time + 120, f'img md5="{"a" * 32}" length="{len(mid_jpg)}">', f'<msg><img length="{len(mid_jpg)}"/></msg>'),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(31,3100,1,?,25,3,?,NULL)",
+                    (send_time + 121, " "),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(32,3200,1,?,26,3,?,?)",
+                    (send_time + 122, "\ufeff", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
+                )
+                # Mixed INTEGER/TEXT storage-class collision & image/text type collision on local_id
+                c.execute(
+                    f"INSERT INTO {table} VALUES(33,3301,1,?,27,3,?,NULL)",
+                    (send_time + 123, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES('33',3302,1,?,28,3,?,NULL)",
+                    (send_time + 124, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(34,3401,1,?,29,3,?,NULL)",
+                    (send_time + 124, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(34,3402,1,?,30,1,?,NULL)",
+                    (send_time + 124, "plain text colliding on local_id=34"),
+                )
                 # Duplicate exact message_id (same shard, table, and local_id) with distinct timestamps
                 c.execute(
                     f"INSERT INTO {table} VALUES(28,2801,1,?,21,3,?,NULL)",
@@ -1731,17 +1827,19 @@ class WeChatImageTests(unittest.TestCase):
             _, _, _, _, quoted_cross_recs = img._collect_conversation_images(snap, "alice", local_id=25, limit=5)
             self.assertIsNone(quoted_cross_recs[0]["image_meta"])
             self.assertTrue(quoted_cross_recs[0]["meta_unresolved"])
-            for junk_lid in (26, 27, 29, 30):
+            for junk_lid in (26, 27, 29, 30, 31, 32):
                 _, _, _, _, junk_recs = img._collect_conversation_images(snap, "alice", local_id=junk_lid, limit=5)
                 self.assertIsNone(junk_recs[0]["image_meta"])
                 self.assertTrue(junk_recs[0]["meta_unresolved"])
                 with self.assertRaisesRegex(RuntimeError, "未完整解析"):
                     img._locate_and_decrypt_message(junk_recs[0], chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
-            # Duplicate exact message_id rejected both with and without --since/--until boundaries
-            for dup_since, dup_until in (
-                (None, None),
-                (send_time + 120, None),
-                (None, send_time + 120),
+            # Duplicate exact message_id rejected across timestamps, mixed INT/TEXT local_id, and non-image collisions
+            for dup_lid, dup_since, dup_until in (
+                (28, None, None),
+                (28, send_time + 120, None),
+                (28, None, send_time + 120),
+                (33, None, None),
+                (34, None, None),
             ):
                 with self.assertRaisesRegex(ValueError, "多条相同的 message_id"):
                     q.dispatch(
@@ -1749,7 +1847,7 @@ class WeChatImageTests(unittest.TestCase):
                             command="image",
                             decrypted_dir=str(snap),
                             conversation_id="alice",
-                            message_id=f"message_0.db:{table}:28",
+                            message_id=f"message_0.db:{table}:{dup_lid}",
                             since=dup_since,
                             until=dup_until,
                             list_only=False,

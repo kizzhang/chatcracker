@@ -1041,7 +1041,7 @@ def _decode_image_content(value: object) -> tuple[str, str, bool]:
     return decoded, status, False
 
 
-_BENIGN_IMAGE_PLACEHOLDER_RE = re.compile(r"^\[[^<>\r\n=\"':/\\]{1,32}\]$")
+_BENIGN_IMAGE_PLACEHOLDER_RE = re.compile(r"^\[[^<>\[\]\x00-\x1f\x7f=\"':/\\]{1,32}\]$")
 
 
 def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool, bool]:
@@ -1050,9 +1050,10 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     Never emits ``raw_text`` and does not run credential redaction prior to XML
     parsing (so comments like ``<!-- key=" --><img .../>`` cannot erase real
     markup); only validated 32-hex ``md5`` and positive integer fields are kept.
-    Non-empty non-XML text other than short bracketed placeholders (e.g.
-    ``[image]`` / ``[图片]``) fails closed as unresolved so truncated or garbled
-    image metadata can never authorize weak timestamp matching.
+    Non-empty non-XML text (including whitespace/BOM-only strings) other than
+    short bracketed placeholders (e.g. ``[image]`` / ``[图片]``) fails closed as
+    unresolved so truncated or garbled image metadata can never authorize weak
+    timestamp matching.
     Returns ``(meta, conflict_or_rejected, incomplete)``.
     """
     if not raw_text:
@@ -1061,7 +1062,7 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         return None, True, True
     body = raw_text.lstrip("\ufeff \t\r\n")
     if not body:
-        return None, False, False
+        return None, True, True
     upper_raw = body.upper()
     if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
@@ -1428,27 +1429,24 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
     ``db_storage`` leaves, and preserves support for a genuinely deleted
     ``db_storage`` directory.
     """
-    manifest_path = decrypted_dir / "snapshot_manifest.json"
-    manifest_state, manifest_st = _lstat_path_state(manifest_path)
-    if manifest_state != "file" or manifest_st is None or not stat.S_ISREG(manifest_st.st_mode):
-        raise ValueError("快照清单缺失、不可读或为不受支持的重解析点，无法确认源账号隔离边界，已拒绝输出明文")
-    try:
-        manifest = json.loads(manifest_path.read_text("utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("无法读取快照清单中的源账号信息，已拒绝输出明文") from exc
-    if not isinstance(manifest, dict):
-        raise ValueError("快照清单格式无效，无法确认源账号隔离边界，已拒绝输出明文")
+    manifest = queries.load_snapshot_manifest(decrypted_dir, reject_reparse=True)
     source = manifest.get("source")
     if not isinstance(source, str) or not source.strip():
         raise ValueError("快照清单缺少有效的源目录字段，无法确认源账号隔离边界，已拒绝输出明文")
     canon = wc._canonical_local_path(Path(source))
     if (
-        not os.path.isabs(str(canon))
+        not canon.drive
+        or not os.path.isabs(str(canon))
         or wc._is_unsupported_output_namespace(canon)
         or not wc._is_local_drive_path(canon)
     ):
         raise ValueError("快照清单中的源目录路径不受支持或无法验证，已拒绝输出明文")
 
+    _assert_no_non_dir_component(
+        canon,
+        "快照清单中的源数据库路径指向非目录对象或不可验证，已拒绝输出明文",
+        stop_at_reparse=True,
+    )
     account_root = _account_root_lexical(canon)
     roots: list[Path] = [account_root]
     resolved_account: Path | None = None
@@ -1464,11 +1462,6 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
         )
         roots.append(resolved_account)
 
-    _assert_no_non_dir_component(
-        canon,
-        "快照清单中的源数据库路径指向非目录对象或不可验证，已拒绝输出明文",
-        stop_at_reparse=True,
-    )
     if wc._has_reparse_component(canon):
         canon_norm = Path(os.path.normpath(str(canon.absolute())))
         base_account = resolved_account if resolved_account is not None else account_root
@@ -1499,20 +1492,18 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
     return deduped
 
 
-def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
+def _infer_account_dir_from_snapshot(decrypted_dir: Path, *, manifest: dict[str, object] | None = None) -> Path | None:
     """Return the manifest-derived local account dir when present and safe for reading."""
-    manifest_path = decrypted_dir / "snapshot_manifest.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        manifest = json.loads(manifest_path.read_text("utf-8"))
-    except (OSError, ValueError):
-        return None
+    if manifest is None:
+        try:
+            manifest = queries.load_snapshot_manifest(decrypted_dir)
+        except ValueError:
+            return None
     source = manifest.get("source")
     if not isinstance(source, str) or not source:
         return None
     canon = wc._canonical_local_path(Path(source))
-    if not _is_safe_local_dir(canon, require_abs=True):
+    if not canon.drive or not _is_safe_local_dir(canon, require_abs=True):
         return None
     account_root = _account_root_lexical(canon)
     return account_root if _is_safe_local_dir(account_root, require_abs=True) else None
@@ -2409,6 +2400,67 @@ def _lookup_contact_names_bounded(root: Path, usernames: set[str]) -> dict[str, 
     return names
 
 
+def _check_exact_id_uniqueness(
+    root: Path,
+    target_table: str,
+    *,
+    local_id: int | None = None,
+    message_id: str | None = None,
+) -> None:
+    """Establish exact-ID uniqueness across ALL rows in ``target_table`` before type/time filters.
+
+    Matches externally represented message identity (``<shard>:<table_name>:<local_id>``)
+    across both INTEGER and TEXT storage classes (e.g. ``5`` vs ``'5'``) and across all
+    message types using a bounded ``LIMIT 2`` query.
+    """
+    target_shard: str | None = None
+    target_lid: int | None = local_id
+    if message_id is not None:
+        parts = message_id.split(":")
+        if len(parts) != 3 or parts[1] != target_table:
+            return
+        target_shard = parts[0]
+        mid_lid = int(parts[2])
+        if target_lid is not None and target_lid != mid_lid:
+            return
+        target_lid = mid_lid
+    if target_lid is None:
+        return
+
+    lid_str = str(target_lid)
+    lid_bytes = _sql_byte_len_expr("local_id")
+    sql = (
+        f"SELECT rowid FROM {queries.quote(target_table)} WHERE "
+        "CASE WHEN typeof(local_id)='integer' THEN (local_id=?) "
+        f"WHEN typeof(local_id)='text' THEN (CASE WHEN {lid_bytes}<=64 THEN (local_id=?) ELSE 0 END) "
+        "ELSE 0 END LIMIT 2"
+    )
+    hits = 0
+    matched_mids: list[str] = []
+    for shard in queries.shards(root):
+        if target_shard is not None and shard.name != target_shard:
+            continue
+        with closing(backend.ro_open(shard)) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+                (target_table,),
+            ).fetchone()
+            if not has_table:
+                continue
+            for _ in conn.execute(sql, (target_lid, lid_str)).fetchall():
+                hits += 1
+                matched_mids.append(f"{shard.name}:{target_table}:{target_lid}")
+                if hits > 1:
+                    if message_id is not None:
+                        raise ValueError(
+                            f"快照中存在多条相同的 message_id={message_id} 记录，无法安全消歧，拒绝导出；请检查快照或改用 --dat 直接指定文件"
+                        )
+                    ids = ", ".join(matched_mids[:5])
+                    raise ValueError(
+                        f"local_id={target_lid} 在快照中存在多条匹配记录，请改用 --message-id 精确指定（同分片或跨消息类型重复时请改用 --dat）：{ids}"
+                    )
+
+
 def _collect_conversation_images(
     directory: Path,
     conversation: str,
@@ -2418,9 +2470,13 @@ def _collect_conversation_images(
     since: int | None = None,
     until: int | None = None,
     limit: int = 20,
+    manifest: dict[str, object] | None = None,
+    require_unique_id: bool = False,
 ) -> tuple[dict[str, object], str, str, str, list[dict[str, object]]]:
-    status = queries.snapshot_status(directory)
-    root = queries.db_root(directory)
+    if manifest is None:
+        manifest = queries.load_snapshot_manifest(directory)
+    status = queries.snapshot_status(directory, manifest=manifest)
+    root = queries.db_root(directory, manifest=manifest)
     if since is not None and until is not None and since > until:
         raise ValueError("--since 不能大于 --until")
 
@@ -2429,6 +2485,8 @@ def _collect_conversation_images(
     resolved_user = _resolve_username_by_hash_bounded(root, chat_hash) if is_raw_hash else conversation
     resolved_cid = resolved_user or chat_hash
     target_table = "Msg_" + chat_hash
+    if require_unique_id:
+        _check_exact_id_uniqueness(root, target_table, local_id=local_id, message_id=message_id)
 
     heap: list[tuple] = []
     for shard in queries.shards(root):
@@ -3042,6 +3100,7 @@ def _locate_and_decrypt_message(
         shortlist.sort(key=lambda item: (item[0], item[1]))
 
         eligible: list[tuple[float, tuple[str, str], bool, Path]] = []
+        failed_shortlist: list[tuple[float, tuple[str, str]]] = []
         best_diff: float | None = None
         for diff, _, is_month, candidate in shortlist:
             if best_diff is not None and diff > best_diff:
@@ -3051,6 +3110,7 @@ def _locate_and_decrypt_message(
             if hit_budget or scan_truncated[0]:
                 return None, ""
             if ev is None:
+                failed_shortlist.append((diff, _stem_key(candidate)))
                 continue
             orig_md5, orig_fmt, orig_size, _, _ = ev
             verified_exp = _expected_sizes(candidate.name, orig_fmt)
@@ -3103,6 +3163,12 @@ def _locate_and_decrypt_message(
         if len(distinct_stems) > 1:
             raise RuntimeError(
                 f"消息 #{local_id} 存在多个同尺寸且时间戳并列的本地图片候选，无法安全消歧；请使用 --dat 直接指定文件。"
+            )
+        winner_diff = eligible[0][0]
+        winner_stem = eligible[0][1]
+        if any(fdiff <= winner_diff and fstem != winner_stem for fdiff, fstem in failed_shortlist):
+            raise RuntimeError(
+                f"消息 #{local_id} 存在时间更近或并列但解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
             )
         winner_is_month = eligible[0][2]
         winner = eligible[0][3]
@@ -3175,6 +3241,7 @@ def _locate_and_decrypt_message(
                 )
             best_prox_diff: float | None = None
             prox_hits: list[tuple[float, tuple[str, str], Path]] = []
+            prox_failed: list[tuple[float, tuple[str, str]]] = []
             for diff, _, candidate in proximity_candidates:
                 if diff > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
                     break
@@ -3184,6 +3251,7 @@ def _locate_and_decrypt_message(
                 if hit_budget or scan_truncated[0]:
                     break
                 if ev is None:
+                    prox_failed.append((diff, _stem_key(candidate)))
                     continue
                 prox_hits.append((diff, _stem_key(candidate), candidate))
                 if best_prox_diff is None:
@@ -3196,6 +3264,12 @@ def _locate_and_decrypt_message(
                 if len({item[1] for item in prox_hits}) > 1:
                     raise RuntimeError(
                         f"消息 #{local_id} 存在多个相同时间戳的本地图片候选且缺少元数据，无法安全消歧。"
+                    )
+                prox_diff = prox_hits[0][0]
+                prox_stem = prox_hits[0][1]
+                if any(fdiff <= prox_diff and fstem != prox_stem for fdiff, fstem in prox_failed):
+                    raise RuntimeError(
+                        f"消息 #{local_id} 存在时间更近或并列但解密校验失败的本地图片候选，拒绝降级匹配更远候选；请使用 --dat 直接指定文件。"
                     )
                 prox_winner = prox_hits[0][2]
                 prox_same_month = bool(msg_calendar_ym is not None and prox_winner.parent.parent.name == msg_calendar_ym)
@@ -3609,8 +3683,9 @@ def dispatch(args) -> int:
             "无法验证快照 db 目录的本地路径，已拒绝输出明文",
         )
 
-    # Establish exact-message/local-id uniqueness independently of time filters
+    # Establish exact-message/local-id uniqueness independently of type/time filters
     # before applying --since/--until to the unique record.
+    initial_manifest = queries.load_snapshot_manifest(directory)
     status, chat_hash, resolved_cid, resolved_name, records = _collect_conversation_images(
         directory,
         conversation,
@@ -3619,9 +3694,11 @@ def dispatch(args) -> int:
         since=None if exact_export else since,
         until=None if exact_export else until,
         limit=fetch_limit,
+        manifest=initial_manifest,
+        require_unique_id=exact_export,
     )
 
-    inferred_account = _infer_account_dir_from_snapshot(directory)
+    inferred_account = _infer_account_dir_from_snapshot(directory, manifest=initial_manifest)
     explicit_account = None
     if account_dir_arg:
         raw_acc = Path(account_dir_arg)

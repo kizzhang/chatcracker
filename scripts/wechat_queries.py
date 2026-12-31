@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import sqlite3
+import stat
 import struct
 import winreg
 
@@ -183,27 +184,69 @@ def discover(data_root=None):
     return sorted(found)
 
 
-def snapshot_status(directory):
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+
+
+def load_snapshot_manifest(directory, *, reject_reparse=False):
+    """Read and validate ``snapshot_manifest.json`` within a strict byte cap."""
     path = directory / 'snapshot_manifest.json'
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError('缺少 snapshot_manifest.json；请先创建经过校验的个人微信快照') from exc
+    attrs = getattr(st, 'st_file_attributes', 0)
+    if reject_reparse and (stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400)):
+        raise ValueError('快照清单为不受支持的重解析点，无法确认快照完整性')
     if not path.is_file():
         raise ValueError('缺少 snapshot_manifest.json；请先创建经过校验的个人微信快照')
-    manifest = json.loads(path.read_text('utf-8'))
+    try:
+        with path.open('rb') as stream:
+            fst = os.fstat(stream.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError('snapshot_manifest.json 不是普通文件')
+            if fst.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
+            raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError('无法读取 snapshot_manifest.json') from exc
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError(f'snapshot_manifest.json 超过大小上限（{MAX_MANIFEST_BYTES} 字节），已拒绝读取')
+    try:
+        manifest = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('snapshot_manifest.json 格式无效') from exc
+    if not isinstance(manifest, dict):
+        raise ValueError('snapshot_manifest.json 根节点必须为 JSON 对象')
+    return manifest
+
+
+def snapshot_status(directory, *, manifest=None):
+    if manifest is None:
+        manifest = load_snapshot_manifest(directory)
     if manifest.get('format') != 'wechat-local-snapshot-v1' or not manifest.get('success') or manifest.get('failed'):
         raise ValueError('拒绝查询失败或不匹配的个人微信快照')
     return {key: manifest.get(key) for key in ('complete', 'wal_processed', 'finished_at', 'cross_database_atomic')}
 
 
-def db_root(directory):
+def db_root(directory, *, manifest=None):
     root = directory / 'db'
     if not is_account_db(root):
         raise ValueError('个人微信快照缺少 db/contact、db/session 或 db/message')
     # The snapshot is immutable; the set of decrypted databases must still match the
     # manifest. A dropped shard would otherwise be silently read as missing history
     # while the snapshot still reports complete, and an added file as genuine data.
-    manifest = json.loads((directory / 'snapshot_manifest.json').read_text('utf-8'))
+    if manifest is None:
+        manifest = load_snapshot_manifest(directory)
+    databases = manifest.get('databases', [])
+    if not isinstance(databases, list):
+        raise ValueError('快照清单中的 databases 字段格式无效')
     resolved_root = root.resolve()
     listed = set()
-    for item in manifest.get('databases', []):
+    for item in databases:
+        if not isinstance(item, dict) or not isinstance(item.get('relative_path'), str) or not item['relative_path']:
+            raise ValueError('快照清单中的数据库条目格式无效')
         path = (root / item['relative_path']).resolve()
         if resolved_root not in path.parents:
             raise ValueError('快照清单中的数据库路径超出 db 目录')
