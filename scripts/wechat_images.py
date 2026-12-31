@@ -776,7 +776,7 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             i = end_c + 3
             continue
         if body.startswith("<![CDATA[", i):
-            if root_completed:
+            if not root_started or root_completed:
                 return {}, True, False
             end_cd = body.find("]]>", i + 9)
             if end_cd < 0:
@@ -829,6 +829,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
 
         is_img = tag_name == "img"
         if is_img:
+            if open_tags and [t.lower() for t in open_tags] != ["msg"]:
+                return {}, True, False
             tags_seen += 1
             if tags_seen > 1:
                 return {}, True, False
@@ -934,6 +936,7 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool, boo
     """
     attrs: dict[str, str] = {}
     malformed_ident = [False]
+    elem_stack: list[str] = []
     state = {"elements": 0, "attrs": 0, "imgs": 0, "rejected": False}
 
     def _reject(*_args: object) -> None:
@@ -945,13 +948,21 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool, boo
         state["attrs"] += len(elem_attrs)
         if state["elements"] > MAX_XML_ELEMENTS or state["attrs"] > MAX_XML_ATTRS:
             _reject()
-        if name.lower() == "img":
+        tag_lower = name.lower()
+        if tag_lower == "img":
+            if elem_stack and elem_stack != ["msg"]:
+                _reject()
             state["imgs"] += 1
             if state["imgs"] > 1:
                 _reject()
             for k, v in elem_attrs.items():
                 if not _record_img_attr(attrs, k, v, malformed_ident):
                     _reject()
+        elem_stack.append(tag_lower)
+
+    def _end_elem(_name: str) -> None:
+        if elem_stack:
+            elem_stack.pop()
 
     parser = expat.ParserCreate()
     parser.StartDoctypeDeclHandler = _reject
@@ -959,6 +970,7 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool, boo
     parser.UnparsedEntityDeclHandler = _reject
     parser.NotationDeclHandler = _reject
     parser.StartElementHandler = _start_elem
+    parser.EndElementHandler = _end_elem
     try:
         parser.Parse(xml_body, True)
     except _XmlAbort:
@@ -1055,19 +1067,18 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
                 body = tail_clean
     has_img_hint = "<img" in body.lower()
     looks_like_xml = body.startswith("<")
-    if not has_img_hint and not looks_like_xml:
+    if not looks_like_xml:
+        if has_img_hint:
+            return None, True, True
         return None, False, False
-    start = body.find("<")
-    if start < 0:
-        return None, True, True
 
     attrs: dict[str, str] = {}
     conflict = False
     incomplete = False
     try:
-        attrs, conflict, incomplete = _parse_xml_img_attrs_expat(body[start:])
+        attrs, conflict, incomplete = _parse_xml_img_attrs_expat(body)
     except expat.ExpatError:
-        attrs, conflict, incomplete = _parse_img_tag_attrs_fallback(body[start:])
+        attrs, conflict, incomplete = _parse_img_tag_attrs_fallback(body)
     if conflict:
         return None, True, True
     if not attrs:
@@ -1323,26 +1334,49 @@ def _account_root_lexical(path: Path) -> Path:
     return norm
 
 
-def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
-    """Derive local account root(s) from manifest ``source`` for output isolation.
+def _resolve_verified_local_root(path: Path, error_message: str) -> Path:
+    """Strictly resolve an existing directory to a verified local non-reparse drive path."""
+    try:
+        resolved = wc._canonical_local_path(path.resolve(strict=True))
+    except OSError as exc:
+        raise ValueError(error_message) from exc
+    if (
+        not os.path.isabs(str(resolved))
+        or wc._is_unsupported_output_namespace(resolved)
+        or not wc._is_local_drive_path(resolved)
+        or wc._has_reparse_component(resolved)
+    ):
+        raise ValueError(error_message)
+    try:
+        if not resolved.is_dir():
+            raise ValueError(error_message)
+    except OSError as exc:
+        raise ValueError(error_message) from exc
+    return resolved
 
-    Handles canonical local ``\\\\?\\X:\\...`` prefixes, deleted ``db_storage``,
-    and junctioned account roots (protecting the resolved local target too).
-    Fails closed (raises ``ValueError``) if a recorded manifest ``source`` cannot
-    be safely verified before plaintext output creation.
+
+def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
+    """Derive local account/source root(s) from manifest ``source`` for output isolation.
+
+    Requires a readable regular ``snapshot_manifest.json`` with a nonempty,
+    verifiable local ``source`` before plaintext export. Protects lexical account
+    roots as well as resolved local targets of junctioned account roots and
+    junctioned ``db_storage`` leaves, while preserving support for a genuinely
+    deleted ``db_storage`` directory.
     """
     manifest_path = decrypted_dir / "snapshot_manifest.json"
-    if not manifest_path.is_file():
-        return []
+    manifest_state, manifest_st = _lstat_path_state(manifest_path)
+    if manifest_state != "file" or manifest_st is None or not stat.S_ISREG(manifest_st.st_mode):
+        raise ValueError("快照清单缺失、不可读或为不受支持的重解析点，无法确认源账号隔离边界，已拒绝输出明文")
     try:
         manifest = json.loads(manifest_path.read_text("utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError("无法读取快照清单中的源账号信息，已拒绝输出明文") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("快照清单格式无效，无法确认源账号隔离边界，已拒绝输出明文")
     source = manifest.get("source")
-    if source is None or source == "":
-        return []
-    if not isinstance(source, str):
-        raise ValueError("快照清单中的源目录字段无效，已拒绝输出明文")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("快照清单缺少有效的源目录字段，无法确认源账号隔离边界，已拒绝输出明文")
     canon = wc._canonical_local_path(Path(source))
     if (
         not os.path.isabs(str(canon))
@@ -1350,25 +1384,45 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
         or not wc._is_local_drive_path(canon)
     ):
         raise ValueError("快照清单中的源目录路径不受支持或无法验证，已拒绝输出明文")
+
     account_root = _account_root_lexical(canon)
-    if not wc._has_reparse_component(account_root):
-        return [account_root]
-    try:
-        resolved_root = wc._canonical_local_path(account_root.resolve(strict=True))
-    except OSError as exc:
-        raise ValueError(
-            "快照清单中的原账号目录已被重定向为不可访问的重解析点，无法确认输出隔离，已拒绝输出明文"
-        ) from exc
-    if (
-        not os.path.isabs(str(resolved_root))
-        or wc._is_unsupported_output_namespace(resolved_root)
-        or not wc._is_local_drive_path(resolved_root)
-        or wc._has_reparse_component(resolved_root)
-    ):
-        raise ValueError(
-            "快照清单中的原账号目录重定向目标不受支持或不可验证，已拒绝输出明文"
+    roots: list[Path] = [account_root]
+    resolved_account: Path | None = None
+    if wc._has_reparse_component(account_root):
+        resolved_account = _resolve_verified_local_root(
+            account_root,
+            "快照清单中的原账号目录重定向目标不可访问或不受支持，已拒绝输出明文",
         )
-    return [account_root, resolved_root]
+        roots.append(resolved_account)
+
+    if wc._has_reparse_component(canon):
+        canon_norm = Path(os.path.normpath(str(canon.absolute())))
+        base_account = resolved_account if resolved_account is not None else account_root
+        is_deleted_direct_leaf = False
+        if ".." not in canon.parts and canon_norm.parent == account_root:
+            leaf_state, _ = _lstat_path_state(base_account / canon_norm.name)
+            is_deleted_direct_leaf = leaf_state == "missing"
+        if not is_deleted_direct_leaf:
+            resolved_source = _resolve_verified_local_root(
+                canon,
+                "快照清单中的源数据库目录重定向目标不可访问或不受支持，已拒绝输出明文",
+            )
+            roots.append(resolved_source)
+            if (
+                resolved_source.name.casefold() == "db_storage"
+                and resolved_source.parent != resolved_source
+                and resolved_source.parent != Path(resolved_source.anchor)
+            ):
+                roots.append(resolved_source.parent)
+
+    deduped: list[Path] = []
+    seen_norm: set[str] = set()
+    for item in roots:
+        key = os.path.normcase(str(item))
+        if key not in seen_norm:
+            seen_norm.add(key)
+            deduped.append(item)
+    return deduped
 
 
 def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
@@ -3149,6 +3203,7 @@ def _locate_and_decrypt_message(
             continue
         sib_kind = _dat_variant_kind(sib.name)
         sib_exp = _expected_sizes(sib.name, sib_fmt)
+        sib_same_month = bool(msg_calendar_ym is not None and sib.parent.parent.name == msg_calendar_ym)
         if match_method == "exact_md5":
             # Different-digest sibling over an exact_md5 match requires complete metadata,
             # an uncontradicted stem mid image, and explicit distinct variant evidence.
@@ -3160,8 +3215,10 @@ def _locate_and_decrypt_message(
             eligible_siblings.append(sib)
             continue
         if match_method == "exact_size":
-            # Size-only promotion requires both independent matching variant metadata
-            # and bounded temporal proximity (<= 7d).
+            # Size-only promotion requires same calendar month for thumbnails,
+            # independent matching variant metadata, and bounded temporal proximity (<= 7d).
+            if sib_kind == "thumb" and not sib_same_month:
+                continue
             if _stem_key(sib) in contradicted_stems:
                 continue
             if _safe_diff(sib) > EXACT_SIZE_MAX_SKEW_SECONDS:
@@ -3172,7 +3229,10 @@ def _locate_and_decrypt_message(
                 continue
             eligible_siblings.append(sib)
             continue
-        # Tier 4 (timestamp_proximity_*): no metadata exists; require same temporal window
+        # Tier 4 (timestamp_proximity_*): no metadata exists; require same calendar month
+        # for thumbnails and same bounded temporal window
+        if sib_kind == "thumb" and not sib_same_month:
+            continue
         if _safe_diff(sib) > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
             continue
         eligible_siblings.append(sib)
@@ -3464,6 +3524,14 @@ def dispatch(args) -> int:
 
     fetch_limit = max(limit, 2) if (local_id is not None and message_id is None and not list_only) else limit
 
+    snap_db_dir = directory / "db"
+    initial_snap_db_resolved: Path | None = None
+    if not list_only:
+        initial_snap_db_resolved = _resolve_verified_local_root(
+            snap_db_dir,
+            "无法验证快照 db 目录的本地路径，已拒绝输出明文",
+        )
+
     status, chat_hash, resolved_cid, resolved_name, records = _collect_conversation_images(
         directory,
         conversation,
@@ -3523,16 +3591,18 @@ def dispatch(args) -> int:
         raise RuntimeError(f"会话 {resolved_name} 中未找到匹配的图片消息")
 
     protected_manifest_accounts = _manifest_account_roots_for_protection(directory)
+    current_snap_db_resolved = _resolve_verified_local_root(
+        snap_db_dir,
+        "快照 db 目录已消失、不可访问或重定向目标不受支持，已拒绝输出明文",
+    )
+    if (
+        initial_snap_db_resolved is None
+        or os.path.normcase(str(current_snap_db_resolved))
+        != os.path.normcase(str(initial_snap_db_resolved))
+    ):
+        raise ValueError("快照 db 目录的实际目标在读取期间发生变化，已拒绝输出明文")
     out_dir = Path(out_dir_arg)
-    protected_roots: list[Path] = [directory]
-    snap_db_dir = directory / "db"
-    snap_db_state, _ = _lstat_path_state(snap_db_dir)
-    if snap_db_state != "missing":
-        protected_roots.append(snap_db_dir)
-        try:
-            protected_roots.append(wc._canonical_local_path(snap_db_dir.resolve(strict=True)))
-        except OSError as exc:
-            raise ValueError("无法验证快照 db 目录的实际路径，已拒绝输出明文") from exc
+    protected_roots: list[Path] = [directory, snap_db_dir, current_snap_db_resolved]
     for root in (*protected_manifest_accounts, inferred_account, explicit_account):
         if root is not None:
             protected_roots.append(root)

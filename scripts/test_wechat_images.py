@@ -351,7 +351,7 @@ class WeChatImageTests(unittest.TestCase):
         )
         self.assertEqual(img.extract_image_meta(weird_xml), {"md5": "0123456789abcdef0123456789abcdef", "thumb_length": 512})
 
-        broken_xml = '<parent md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="999"'
+        broken_xml = '<msg md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="999"'
         self.assertEqual(img.extract_image_meta(broken_xml)["md5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
         # Quote-aware malformed XML ignores hyphenated data-md5, quoted-inside-value md5,
@@ -368,9 +368,16 @@ class WeChatImageTests(unittest.TestCase):
         self.assertEqual(img._extract_image_meta_with_status(comment_fake), ({"length": 1600}, False, False))
         comment_unclosed_img = '<msg><!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"'
         self.assertEqual(img._extract_image_meta_with_status(comment_unclosed_img), (None, True, True))
-        parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'>a & b<img length="1600"/></parent>'
+        parent_attr_fake = '<msg title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'>a & b<img length="1600"/></msg>'
         self.assertEqual(img._extract_image_meta_with_status(parent_attr_fake), ({"length": 1600}, False, False))
-        # Truncated XML with BOM / CRLF / spaced BOM / unclosed parent / mismatched or case-mismatched closing tag fails closed
+        # Valid XML declarations, comments, and PIs before <msg> remain accepted in both Expat & fallback
+        for valid_prolog in (
+            '<?xml version="1.0" encoding="utf-8"?><!-- ok --><msg><img length="800"/></msg>',
+            '<?xml version="1.0"?><!-- ok --><msg>a & b<img length="800"/></msg>',
+            'wxid_sender:\n<?xml version="1.0"?><msg><img length="800"/></msg>',
+        ):
+            self.assertEqual(img._extract_image_meta_with_status(valid_prolog), ({"length": 800}, False, False))
+        # Truncated XML, pre-root garbage/CDATA, quoted/nested <img>, and trailing junk all fail closed
         for bad_xml in (
             "\ufeff<msg><im",
             "  \ufeff<msg><im",
@@ -383,8 +390,16 @@ class WeChatImageTests(unittest.TestCase):
             '<msg><img length="2048"/></MSG>',
             '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"/></msg><img hdlength="2600"/>',
             '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"/></msg>trailing',
+            'junk<msg><img length="800"/></msg>',
+            'junk<msg>a & b<img length="800"/></msg>',
+            'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><quote><img length="1600"/></quote>',
+            '<![CDATA[junk]]><msg><img length="800"/></msg>',
+            '<!-- ok -->junk<msg><img length="800"/></msg>',
+            '<msg><quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote></msg>',
+            '<msg>a & b<quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote></msg>',
+            '<quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote>',
         ):
-            self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
+            self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True), f"must reject {bad_xml!r}")
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
         self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
         # Duplicate identifying attributes on single <img> vs ambiguous multi-<img> elements (e.g. quoted <img>)
@@ -806,7 +821,8 @@ class WeChatImageTests(unittest.TestCase):
             (account_b / "msg" / "attach").mkdir(parents=True)
             for src_variant in (account_a / "db_storage", Path("\\\\?\\" + str(account_a / "db_storage"))):
                 (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, src_variant), encoding="utf-8")
-                with self.assertRaises(ValueError):
+                self.assertEqual(img._manifest_account_roots_for_protection(snap), [account_a])
+                with self.assertRaisesRegex(ValueError, "分离|祖先"):
                     q.dispatch(
                         Namespace(
                             command="image",
@@ -821,10 +837,13 @@ class WeChatImageTests(unittest.TestCase):
                         )
                     )
 
-            # 5. If manifest original account root later becomes a junction to moved_account,
-            #    explicit --account-dir override MUST STILL protect moved_account from plaintext output!
+            # 5. If manifest original account root OR db_storage leaf is a junction, explicit
+            #    --account-dir override MUST STILL protect the resolved target; missing/empty
+            #    manifest source or a disappearing snapshot db junction MUST fail closed on export
+            #    while keeping --list working.
             moved_account = root / "moved_account"
-            moved_account.mkdir()
+            moved_db_storage = moved_account / "db_storage"
+            moved_db_storage.mkdir(parents=True)
             junc_orig = root / "junc_orig_account"
             mk_orig_j = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(junc_orig), str(moved_account)],
@@ -833,7 +852,7 @@ class WeChatImageTests(unittest.TestCase):
             )
             self.assertEqual(mk_orig_j.returncode, 0)
             (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, junc_orig / "db_storage"), encoding="utf-8")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "分离|祖先"):
                 q.dispatch(
                     Namespace(
                         command="image",
@@ -847,6 +866,102 @@ class WeChatImageTests(unittest.TestCase):
                         kvcomm_dir=str(kvcomm),
                     )
                 )
+
+            # 5b. Ordinary original account dir with junctioned db_storage leaf -> moved_account\db_storage
+            ord_orig = root / "ordinary_orig_account"
+            ord_orig.mkdir()
+            mk_leaf_j = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(ord_orig / "db_storage"), str(moved_db_storage)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(mk_leaf_j.returncode, 0)
+            (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, ord_orig / "db_storage"), encoding="utf-8")
+            leaf_roots = img._manifest_account_roots_for_protection(snap)
+            self.assertIn(moved_db_storage, leaf_roots)
+            self.assertIn(moved_account, leaf_roots)
+            for bad_target in (moved_db_storage / "export", moved_account / "export"):
+                with self.assertRaisesRegex(ValueError, "分离|祖先"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            local_id=1,
+                            list_only=False,
+                            dat=None,
+                            account_dir=str(account_b),
+                            out_dir=str(bad_target),
+                            kvcomm_dir=str(kvcomm),
+                        )
+                    )
+
+            # 5c. Missing/null/empty manifest source fails closed for export while --list still works
+            base_manifest = json.loads(manifest_with_dbs(db, account_a / "db_storage"))
+            for bad_src_manifest in (
+                {k: v for k, v in base_manifest.items() if k != "source"},
+                {**base_manifest, "source": None},
+                {**base_manifest, "source": ""},
+                {**base_manifest, "source": "   "},
+            ):
+                (snap / "snapshot_manifest.json").write_text(json.dumps(bad_src_manifest), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "源目录"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            local_id=1,
+                            list_only=False,
+                            dat=None,
+                            account_dir=str(account_b),
+                            out_dir=str(root / "bad_src_out"),
+                            kvcomm_dir=str(kvcomm),
+                        )
+                    )
+                list_buf_empty_src = io.StringIO()
+                with redirect_stdout(list_buf_empty_src):
+                    rc_l = q.dispatch(Namespace(command="image", decrypted_dir=str(snap), conversation_id="alice", list_only=True, limit=1))
+                self.assertEqual(rc_l, 0)
+
+            # 5d. Disappearing snapshot db junction between collection and staging fails closed
+            snap_j = root / "snap_junc_db"
+            snap_j.mkdir()
+            phys_db = root / "physical_snap_db"
+            phys_db.mkdir()
+            for folder in ("contact", "session", "message"):
+                (phys_db / folder).mkdir()
+            for rel_db in ("contact/contact.db", "session/session.db", "message/message_0.db"):
+                (phys_db / rel_db).write_bytes((db / rel_db).read_bytes())
+            mk_snap_j = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(snap_j / "db"), str(phys_db)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(mk_snap_j.returncode, 0)
+            (snap_j / "snapshot_manifest.json").write_text(manifest_with_dbs(phys_db, account_a / "db_storage"), encoding="utf-8")
+            orig_collect_imgs = img._collect_conversation_images
+
+            def remove_db_junc_after_collect(*a, **kw):
+                out_res = orig_collect_imgs(*a, **kw)
+                (snap_j / "db").rmdir()
+                return out_res
+
+            with patch.object(img, "_collect_conversation_images", side_effect=remove_db_junc_after_collect):
+                with self.assertRaisesRegex(ValueError, "快照 db 目录"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap_j),
+                            conversation_id="alice",
+                            local_id=1,
+                            list_only=False,
+                            dat=None,
+                            account_dir=str(account_b),
+                            out_dir=str(phys_db / "escaped_out"),
+                            kvcomm_dir=str(kvcomm),
+                        )
+                    )
 
     def test_matching_integrity_budgets_ambiguity_ties_and_end_to_end_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -982,7 +1097,8 @@ class WeChatImageTests(unittest.TestCase):
                 )
             p_decoy_t.unlink()
             p_real_t.unlink()
-            # Near month boundary (Dec 2): standalone November thumbnail MUST NOT match via exact_size OR timestamp fallback
+            # Near month boundary (Dec 2): standalone November thumbnail MUST NOT match via exact_size OR timestamp fallback,
+            # AND a November regular image MUST NOT promote its November _t.dat sibling under --prefer thumb!
             dec2_time = int(datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc).timestamp())
             p_nov_only = prev_dir / "nov_only_t.dat"
             p_nov_only.write_bytes(build_v2_or_v1_dat(self.aes, thumb_a, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
@@ -997,6 +1113,23 @@ class WeChatImageTests(unittest.TestCase):
                         [None],
                         kvcomm_dir=kvcomm,
                     )
+            p_nov_mid = prev_dir / "nov_only.dat"
+            p_nov_mid.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_nov_mid, (dec2_time, dec2_time))
+            os.utime(p_nov_only, (dec2_time + 1, dec2_time + 1))
+            for dec2_sib_meta in ({"length": len(mid_jpg), "thumb_length": len(thumb_a)}, None):
+                res_nov_keep_mid = img._locate_and_decrypt_message(
+                    {**msg_tier2, "send_time": dec2_time, "image_meta": dec2_sib_meta},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    prefer="thumb",
+                    kvcomm_dir=kvcomm,
+                )
+                self.assertEqual(res_nov_keep_mid["variant"], "mid")
+                self.assertEqual(res_nov_keep_mid["bytes"], mid_jpg)
+            p_nov_mid.unlink()
             p_nov_only.unlink()
             prev_dir.rmdir()
             prev_dir.parent.rmdir()
@@ -1521,9 +1654,20 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(18,1800,1,?,11,3,?,NULL)",
                     (send_time + 100, f'<msg><img md5="{"e" * 31}" length="{len(mid_jpg)}"/></msg>'),
                 )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(25,2500,1,?,18,3,?,?)",
+                    (
+                        send_time + 110,
+                        f'<msg><img length="{len(mid_jpg)}"/></msg>',
+                        zstd.compress(f'<msg><quote><img md5="{mid_md5}"/></quote></msg>'.encode("utf-8")),
+                    ),
+                )
             _, _, _, _, merged_recs = img._collect_conversation_images(snap, "alice", local_id=9, limit=5)
             self.assertEqual(merged_recs[0]["image_meta"]["md5"], mid_md5)
             self.assertFalse(merged_recs[0]["meta_unresolved"])
+            _, _, _, _, quoted_cross_recs = img._collect_conversation_images(snap, "alice", local_id=25, limit=5)
+            self.assertIsNone(quoted_cross_recs[0]["image_meta"])
+            self.assertTrue(quoted_cross_recs[0]["meta_unresolved"])
             _, _, _, _, unres_recs = img._collect_conversation_images(snap, "alice", local_id=10, limit=5)
             self.assertIsNone(unres_recs[0]["image_meta"])
             self.assertTrue(unres_recs[0]["meta_unresolved"])
