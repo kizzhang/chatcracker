@@ -236,8 +236,17 @@ class WeChatImageTests(unittest.TestCase):
         bmp_bad_off = b"BM" + struct.pack("<III", 54, 0, 20) + struct.pack("<IiiHHIIIIII", 40, 1, 1, 1, 24, 0, 0, 0, 0, 0, 0)
         # (f) 16-byte WXGF ending with bare 6-byte VPS marker
         wxgf_bare = b"wxgf" + b"\x00" * 6 + b"\x00\x00\x00\x01\x40\x01"
+        # (g) JPEG with SOS followed exclusively by restart markers/fill bytes + EOI (no scan data)
+        jpg_restart_only = b"\xff\xd8" + sof0 + sos + b"\xff\xd0\xff\xd1\xff\xff\xd9"
+        # (h) WebP with ANMF chunk containing 26 zero bytes and no nested VP8/VP8L frame payload
+        webp_empty_anmf = b"RIFF" + struct.pack("<I", 38) + b"WEBP" + b"ANMF" + struct.pack("<I", 26) + bytes(26)
+        # (i) 1920x1080 24-bit uncompressed BMP declaring only 1 byte of pixel data
+        bmp_tiny_pixels = b"BM" + struct.pack("<III", 55, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 24, 0, 1, 0, 0, 0, 0) + b"\x00"
 
-        for bad in (bytes(bad_png), jpg_empty_scan, gif_empty_img, webp_vp8x_only, bmp_bad_off, wxgf_bare):
+        for bad in (
+            bytes(bad_png), jpg_empty_scan, gif_empty_img, webp_vp8x_only,
+            bmp_bad_off, wxgf_bare, jpg_restart_only, webp_empty_anmf, bmp_tiny_pixels,
+        ):
             with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
                 img.decrypt_dat_bytes(bad, self.aes, [None])
 
@@ -335,6 +344,14 @@ class WeChatImageTests(unittest.TestCase):
             found = img.kvcomm_stat_files(kvcomm)
             self.assertTrue(all("444444" not in p.name for p in found))
 
+            # Kvcomm discovery is bounded cleanly by MAX_KVCOMM_STAT_FILES / MAX_KVCOMM_SCAN_ENTRIES
+            flood_kv = root / "flood_kv"
+            flood_kv.mkdir()
+            for i in range(80):
+                (flood_kv / f"key_{100000 + i}_0.statistic").write_bytes(b"x")
+            with patch.object(img, "MAX_KVCOMM_STAT_FILES", 10):
+                self.assertLessEqual(len(img.kvcomm_stat_files(flood_kv)), 10)
+
     def test_resolve_ffmpeg_rejects_cwd_network_and_reparse_redirection(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -360,18 +377,35 @@ class WeChatImageTests(unittest.TestCase):
                 os.chdir(decoy_cwd)
                 with patch.dict(
                     os.environ,
-                    {"PATH": os.pathsep.join([".", "rel", str(decoy_cwd), str(junc_bin), r"\/server\share"])},
+                    {"PATH": os.pathsep.join([".", "rel", r"\Tools", str(decoy_cwd), str(junc_bin), r"\/server\share"])},
                 ):
                     self.assertIsNone(img.resolve_ffmpeg())
                 with patch.dict(os.environ, {"PATH": str(trusted_bin)}), \
                      patch.object(wc.kernel32, "GetDriveTypeW", return_value=4):
                     self.assertIsNone(img.resolve_ffmpeg())
-                # Symlink inside trusted_bin pointing to UNC or CWD must be rejected
+
+                # Symlink on candidate ONLY (not PATH dir!) pointing to UNC or chained link must invoke readlink & reject
+                orig_is_reparse = wc._is_reparse_path
+                readlink_calls = [0]
+
+                def only_exe_is_reparse(p: Path) -> bool:
+                    if p.name.lower() == "ffmpeg.exe":
+                        return True
+                    return orig_is_reparse(p)
+
+                def fake_readlink_unc(p):
+                    readlink_calls[0] += 1
+                    return r"\\evil.invalid\share\ffmpeg.exe"
+
                 with patch.dict(os.environ, {"PATH": str(trusted_bin)}), \
-                     patch.object(wc, "_is_reparse_path", return_value=True), \
-                     patch.object(os, "readlink", return_value=r"\\evil.invalid\share\ffmpeg.exe"):
+                     patch.object(wc, "_is_reparse_path", side_effect=only_exe_is_reparse), \
+                     patch.object(os, "readlink", side_effect=fake_readlink_unc):
                     self.assertIsNone(img.resolve_ffmpeg())
-                with patch.dict(os.environ, {"PATH": f".{os.pathsep}{decoy_cwd}{os.pathsep}{trusted_bin}"}):
+                self.assertGreaterEqual(readlink_calls[0], 1)
+
+                # Ancestor CWD (like %USERPROFILE% with WinGet/Scoop under it, or C:\) MUST still resolve trusted_bin!
+                os.chdir(root)
+                with patch.dict(os.environ, {"PATH": str(trusted_bin)}):
                     self.assertEqual(img.resolve_ffmpeg(), str(real_exe))
             finally:
                 os.chdir(orig_cwd)
@@ -501,7 +535,7 @@ class WeChatImageTests(unittest.TestCase):
                     )
                 )
 
-            # 4. Snapshot manifest whose db_storage was deleted STILL protects Account A root
+            # 4. Snapshot manifest with deleted db_storage OR extended-length \\?\ path STILL protects Account A root
             snap = root / "snap_missing_src"
             db = snap / "db"
             for folder in ("contact", "session", "message"):
@@ -516,23 +550,23 @@ class WeChatImageTests(unittest.TestCase):
                 c.execute("INSERT INTO Name2Id VALUES('alice')")
                 c.execute(f"CREATE TABLE {table}(local_id,server_id,real_sender_id,create_time,sort_seq,local_type,message_content,compress_content)")
                 c.execute(f"INSERT INTO {table} VALUES(1,100,1,1765792800,1,3,?,NULL)", ('<msg><img md5="0123456789abcdef0123456789abcdef"/></msg>',))
-            # source points to nonexistent account_a/db_storage while account_a itself still exists!
-            (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, account_a / "db_storage"), encoding="utf-8")
             (account_b / "msg" / "attach").mkdir(parents=True)
-            with self.assertRaises(ValueError):
-                q.dispatch(
-                    Namespace(
-                        command="image",
-                        decrypted_dir=str(snap),
-                        conversation_id="alice",
-                        local_id=1,
-                        list_only=False,
-                        dat=None,
-                        account_dir=str(account_b),
-                        out_dir=str(account_a / "protected_leak"),
-                        kvcomm_dir=str(kvcomm),
+            for src_variant in (account_a / "db_storage", Path("\\\\?\\" + str(account_a / "db_storage"))):
+                (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, src_variant), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            local_id=1,
+                            list_only=False,
+                            dat=None,
+                            account_dir=str(account_b),
+                            out_dir=str(account_a / "protected_leak"),
+                            kvcomm_dir=str(kvcomm),
+                        )
                     )
-                )
 
     def test_matching_integrity_budgets_ambiguity_ties_and_end_to_end_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -611,14 +645,69 @@ class WeChatImageTests(unittest.TestCase):
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
-            # 5. Streaming scan budget counts unusable entries too
+            # 5. Streaming scan budget counts unusable entries, AND O(1) sibling lookup still succeeds
+            #    when matched_file is found right at the scan budget limit
             for i in range(12):
-                (img_dir / f"junk_{i}.dat").write_bytes(b"")  # unusable 0-byte files
+                (img_dir / f"junk_{i}.dat").write_bytes(b"")
             sb = [5]
             st = [False]
             got = img._gather_dat_files(account_dir / "msg" / "attach" / chat_hash, [ym], budget_left=sb, truncated_flag=st)
             self.assertEqual(got, [])
             self.assertTrue(st[0])
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5b. Case-insensitive stem contradiction on Windows: Abc.dat wrong MD5 blocks abc_t.dat!
+            wrong_mid_case = synthetic_jpeg(1600, seed=41)
+            wrong_thumb_case = synthetic_jpeg(450, seed=42)
+            (img_dir / "AbcStem.dat").write_bytes(build_v2_or_v1_dat(self.aes, wrong_mid_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            (img_dir / "abcstem_t.dat").write_bytes(build_v2_or_v1_dat(self.aes, wrong_thumb_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(img_dir / "AbcStem.dat", (send_time, send_time))
+            os.utime(img_dir / "abcstem_t.dat", (send_time, send_time))
+            msg_case = {**msg_tier2, "image_meta": {"md5": "a" * 32, "length": 1600, "thumb_length": len(wrong_thumb_case)}}
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                img._locate_and_decrypt_message(msg_case, chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5c. Standalone thumbnail from another year must NOT match via exact_size
+            old_dir = account_dir / "msg" / "attach" / chat_hash / "2024-01" / "Img"
+            old_dir.mkdir(parents=True)
+            old_thumb = old_dir / "oldyear_t.dat"
+            old_thumb.write_bytes(build_v2_or_v1_dat(self.aes, wrong_thumb_case, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(old_thumb, (send_time - 30_000_000, send_time - 30_000_000))
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                img._locate_and_decrypt_message(msg_case, chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+            old_thumb.unlink()
+
+            # 5d. Verified exact_md5 match succeeds with O(1) sibling lookup even when scan budget is exhausted
+            p_tight = img_dir / "tight01.dat"
+            p_tight.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_tight, (send_time, send_time))
+            with patch.object(img, "MAX_ATTACH_SCAN_ENTRIES", 1):
+                res_tight = img._locate_and_decrypt_message(msg_tier2, chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
+            self.assertEqual(res_tight["bytes"], mid_jpg)
+            p_tight.unlink()
+
+            # 5e. Sibling promotion MUST revalidate original matched_file (reject if original vanishes/changes)
+            p_orig = img_dir / "prom01.dat"
+            p_orig_hd = img_dir / "prom01_h.dat"
+            p_orig.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_orig_hd.write_bytes(build_v2_or_v1_dat(self.aes, hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_orig, (send_time, send_time))
+            os.utime(p_orig_hd, (send_time + 5, send_time + 5))
+            msg_prom = {**msg_tier2, "image_meta": {"md5": mid_md5, "length": len(mid_jpg), "hd_length": len(hd_png)}}
+            orig_dec = img.decrypt_dat_file
+
+            def delete_orig_when_hd_checked(path, *a, **kw):
+                res_d = orig_dec(path, *a, **kw)
+                if path.name == "prom01_h.dat" and p_orig.exists():
+                    p_orig.unlink()
+                return res_d
+
+            with patch.object(img, "decrypt_dat_file", side_effect=delete_orig_when_hd_checked):
+                with self.assertRaisesRegex(RuntimeError, "复验失败|发生变化"):
+                    img._locate_and_decrypt_message(msg_prom, chat_hash, account_dir, self.aes, [None], prefer="best", kvcomm_dir=kvcomm)
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 

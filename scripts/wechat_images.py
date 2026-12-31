@@ -48,8 +48,11 @@ MAX_IMAGE_XML_CHARS = 500_000
 MAX_XML_INT_DIGITS = 18
 MAX_CONTAINER_CHUNKS = 65_536
 TIMESTAMP_FALLBACK_WINDOW_SECONDS = 900
+THUMB_EXACT_SIZE_MAX_SKEW_SECONDS = 7 * 86400
 MAX_ATTACH_SCAN_ENTRIES = 10_000
 MAX_CANDIDATE_DECRYPTS_PER_MESSAGE = 64
+MAX_KVCOMM_SCAN_ENTRIES = 1024
+MAX_KVCOMM_STAT_FILES = 64
 
 CREATE_SUSPENDED = 0x00000004
 TH32CS_SNAPTHREAD = 0x00000004
@@ -363,19 +366,28 @@ def _validate_jpeg(data: bytes) -> bool:
             has_sof = True
         if marker == 0xDA:  # SOS
             pos += seg_len
-            scan_start = pos
+            non_marker_bytes = 0
             while True:
                 ff = data.find(b"\xff", pos)
                 if ff < 0 or ff + 1 >= length:
                     return False
+                if ff > pos:
+                    non_marker_bytes += ff - pos
                 nxt = data[ff + 1]
-                if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                if nxt == 0x00:
+                    # Byte-stuffed 0xFF inside entropy-coded scan data
+                    non_marker_bytes += 1
+                    pos = ff + 2
+                    continue
+                if 0xD0 <= nxt <= 0xD7:
+                    # Restart marker (not entropy-coded image data)
                     pos = ff + 2
                     continue
                 if nxt == 0xFF:
+                    # Fill byte before marker
                     pos = ff + 1
                     continue
-                if ff > scan_start:
+                if non_marker_bytes > 0:
                     has_scan_data = True
                 pos = ff
                 break
@@ -469,8 +481,20 @@ def _validate_webp(data: bytes) -> bool:
         # VP8X is only an extended metadata header; require actual frame/image data.
         if fourcc in (b"VP8 ", b"VP8L") and csize >= 10:
             has_image_payload = True
-        elif fourcc == b"ANMF" and csize >= 24:
-            has_image_payload = True
+        elif fourcc == b"ANMF" and csize >= 26:
+            # ANMF has a 16-byte frame header followed by nested frame sub-chunks.
+            sub_pos = pos + 8 + 16
+            sub_chunks = 0
+            while sub_pos + 8 <= cend and sub_chunks < 64:
+                sub_fourcc = data[sub_pos : sub_pos + 4]
+                sub_size = struct.unpack_from("<I", data, sub_pos + 4)[0]
+                sub_end = sub_pos + 8 + sub_size
+                if sub_end > cend:
+                    return False
+                if sub_fourcc in (b"VP8 ", b"VP8L") and sub_size >= 10:
+                    has_image_payload = True
+                sub_pos = sub_end + (sub_size & 1)
+                sub_chunks += 1
         pos = cend + (csize & 1)
         chunks += 1
     return has_image_payload
@@ -486,13 +510,21 @@ def _validate_bmp(data: bytes) -> bool:
     if dib_size == 12 and len(data) >= 26:
         if not (14 + dib_size <= bf_off < bf_size):
             return False
-        w, h = struct.unpack_from("<HH", data, 18)
-        return w > 0 and h > 0
+        w, h, planes, bpp = struct.unpack_from("<HHHH", data, 18)
+        if w == 0 or h == 0 or planes != 1 or bpp not in (1, 4, 8, 24):
+            return False
+        row_stride = ((w * bpp + 31) // 32) * 4
+        return bf_off + row_stride * h <= bf_size
     if dib_size >= 40 and 14 + dib_size <= len(data):
         if not (14 + dib_size <= bf_off < bf_size):
             return False
-        w, h = struct.unpack_from("<ii", data, 18)
-        return w > 0 and h != 0
+        w, h, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
+        if w <= 0 or h == 0 or planes != 1 or bpp not in (1, 4, 8, 16, 24, 32):
+            return False
+        if compression == 0:
+            row_stride = ((w * bpp + 31) // 32) * 4
+            return bf_off + row_stride * abs(h) <= bf_size
+        return True
     return False
 
 
@@ -586,7 +618,8 @@ def resolve_ffmpeg() -> str | None:
             continue
         entry_path = Path(cleaned)
         if (
-            wc._is_unsupported_output_namespace(entry_path)
+            not entry_path.drive
+            or wc._is_unsupported_output_namespace(entry_path)
             or not wc._is_local_drive_path(entry_path)
             or wc._has_reparse_component(entry_path)
         ):
@@ -603,7 +636,8 @@ def resolve_ffmpeg() -> str | None:
         except OSError:
             continue
         if wc._is_reparse_path(candidate):
-            # Inspect symlink target lexically before following it (blocks UNC/network probes)
+            # Allow single-hop local package-manager symlinks (e.g. WinGet/Scoop),
+            # rejecting UNC/remote targets and chained redirects BEFORE resolving.
             try:
                 raw_target = os.readlink(candidate)
             except OSError:
@@ -612,12 +646,14 @@ def resolve_ffmpeg() -> str | None:
             if not target_path.is_absolute():
                 target_path = entry_path / target_path
             canon_target = wc._canonical_local_path(target_path)
-            if wc._is_unsupported_output_namespace(canon_target) or not wc._is_local_drive_path(canon_target):
+            if (
+                not canon_target.drive
+                or wc._is_unsupported_output_namespace(canon_target)
+                or not wc._is_local_drive_path(canon_target)
+                or wc._has_reparse_component(canon_target)
+            ):
                 continue
-            try:
-                resolved_exe = wc._canonical_local_path(candidate.resolve())
-            except OSError:
-                continue
+            resolved_exe = Path(os.path.normpath(str(canon_target.absolute())))
         else:
             if not stat.S_ISREG(st.st_mode):
                 continue
@@ -629,7 +665,7 @@ def resolve_ffmpeg() -> str | None:
             or resolved_exe.suffix.lower() != ".exe"
         ):
             continue
-        if cwd is not None and (wc._same_existing_path(resolved_exe.parent, cwd) or cwd in resolved_exe.parents):
+        if cwd is not None and wc._same_existing_path(resolved_exe.parent, cwd):
             continue
         try:
             if resolved_exe.is_file():
@@ -652,12 +688,21 @@ def _is_safe_local_dir(path: Path, *, require_abs: bool = True) -> bool:
         return False
 
 
-def _scan_kvcomm_dir(folder: Path, allowed_root: Path, seen: set[Path], out: list[Path]) -> None:
-    if wc._is_reparse_path(folder):
+def _scan_kvcomm_dir(
+    folder: Path,
+    allowed_root: Path,
+    seen: set[Path],
+    out: list[Path],
+    budget: list[int],
+) -> None:
+    if budget[0] <= 0 or len(out) >= MAX_KVCOMM_STAT_FILES or wc._is_reparse_path(folder):
         return
     try:
         with os.scandir(folder) as it:
             for entry in it:
+                if budget[0] <= 0 or len(out) >= MAX_KVCOMM_STAT_FILES:
+                    return
+                budget[0] -= 1
                 name = entry.name
                 if not (name.startswith("key_") and name.endswith(".statistic")):
                     continue
@@ -684,7 +729,7 @@ def _scan_kvcomm_dir(folder: Path, allowed_root: Path, seen: set[Path], out: lis
 
 
 def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
-    """Locate local WeChat 4.x kvcomm ``key_*.statistic`` files without following reparses."""
+    """Bounded discovery of local WeChat 4.x kvcomm ``key_*.statistic`` files."""
     candidates: list[Path] = []
     roots: list[tuple[Path, bool]] = []
     if kvcomm_dir is not None:
@@ -696,17 +741,23 @@ def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
                 roots.append((Path(base) / "Tencent" / "xwechat", True))
 
     seen: set[Path] = set()
+    budget = [MAX_KVCOMM_SCAN_ENTRIES]
     for root, require_abs in roots:
+        if budget[0] <= 0 or len(candidates) >= MAX_KVCOMM_STAT_FILES:
+            break
         if not _is_safe_local_dir(root, require_abs=require_abs):
             continue
         resolved_root = root.resolve()
-        _scan_kvcomm_dir(resolved_root, resolved_root, seen, candidates)
+        _scan_kvcomm_dir(resolved_root, resolved_root, seen, candidates, budget)
         direct_kv = resolved_root / "kvcomm"
-        if not wc._is_reparse_path(direct_kv) and direct_kv.is_dir():
-            _scan_kvcomm_dir(direct_kv, resolved_root, seen, candidates)
+        if budget[0] > 0 and len(candidates) < MAX_KVCOMM_STAT_FILES and not wc._is_reparse_path(direct_kv) and direct_kv.is_dir():
+            _scan_kvcomm_dir(direct_kv, resolved_root, seen, candidates, budget)
         try:
             with os.scandir(resolved_root) as it:
                 for entry in it:
+                    if budget[0] <= 0 or len(candidates) >= MAX_KVCOMM_STAT_FILES:
+                        break
+                    budget[0] -= 1
                     if not entry.name.lower().startswith("net"):
                         continue
                     net_dir = Path(entry.path)
@@ -714,7 +765,7 @@ def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
                         continue
                     kv_sub = net_dir / "kvcomm"
                     if not wc._is_reparse_path(kv_sub) and kv_sub.is_dir():
-                        _scan_kvcomm_dir(kv_sub, resolved_root, seen, candidates)
+                        _scan_kvcomm_dir(kv_sub, resolved_root, seen, candidates, budget)
         except OSError:
             continue
 
@@ -750,8 +801,8 @@ def _account_root_lexical(path: Path) -> Path:
 def _manifest_account_root_for_protection(decrypted_dir: Path) -> Path | None:
     """Lexically derive a local account root from manifest ``source`` for output isolation.
 
-    Works even if ``db_storage`` was later moved or deleted, without probing
-    remote/UNC paths or reparse targets.
+    Handles canonical local ``\\\\?\\X:\\...`` prefixes, deleted ``db_storage``,
+    or a junctioned ``db_storage`` leaf without probing remote/UNC paths.
     """
     manifest_path = decrypted_dir / "snapshot_manifest.json"
     if not manifest_path.is_file():
@@ -763,26 +814,36 @@ def _manifest_account_root_for_protection(decrypted_dir: Path) -> Path | None:
     source = manifest.get("source")
     if not isinstance(source, str) or not source:
         return None
-    raw_path = Path(source)
+    canon = wc._canonical_local_path(Path(source))
     if (
-        not os.path.isabs(source)
-        or wc._is_unsupported_output_namespace(raw_path)
-        or not wc._is_local_drive_path(raw_path)
-        or wc._has_reparse_component(raw_path)
+        not os.path.isabs(str(canon))
+        or wc._is_unsupported_output_namespace(canon)
+        or not wc._is_local_drive_path(canon)
     ):
         return None
-    account_root = _account_root_lexical(raw_path)
+    account_root = _account_root_lexical(canon)
     if wc._has_reparse_component(account_root):
         return None
     return account_root
 
 
 def _infer_account_dir_from_snapshot(decrypted_dir: Path) -> Path | None:
-    """Return the manifest-derived local account dir when present and safe."""
-    account_root = _manifest_account_root_for_protection(decrypted_dir)
-    if account_root is None:
+    """Return the manifest-derived local account dir when present and safe for reading."""
+    manifest_path = decrypted_dir / "snapshot_manifest.json"
+    if not manifest_path.is_file():
         return None
-    return account_root if _is_safe_local_dir(account_root) else None
+    try:
+        manifest = json.loads(manifest_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    source = manifest.get("source")
+    if not isinstance(source, str) or not source:
+        return None
+    raw_path = Path(source)
+    if not _is_safe_local_dir(raw_path, require_abs=True):
+        return None
+    account_root = _account_root_lexical(raw_path)
+    return account_root if _is_safe_local_dir(account_root, require_abs=True) else None
 
 
 def _infer_account_dir_from_dat(dat_path: Path) -> Path | None:
@@ -1218,6 +1279,8 @@ def convert_wxgf_to_png(wxgf_bytes: bytes) -> bytes:
 
 def peek_dat_payload_sizes(dat_path: Path) -> set[int]:
     """O(1) header inspection returning candidate decrypted payload sizes."""
+    if wc._is_reparse_path(dat_path):
+        return set()
     try:
         file_size = dat_path.stat().st_size
         with dat_path.open("rb") as stream:
@@ -1517,16 +1580,18 @@ def _dat_variant_kind(name: str) -> str:
         return "thumb"
     if low.endswith("_b.dat"):
         return "big"
+    if low.endswith("_c.dat"):
+        return "compressed"
     return "mid"
 
 
 def _dat_variant_rank(name: str, prefer: str) -> tuple[int, str]:
     kind = _dat_variant_kind(name)
     order_map = {
-        "best": {"hd": 0, "big": 1, "mid": 2, "thumb": 3},
-        "hd": {"hd": 0, "big": 1, "mid": 2, "thumb": 3},
-        "mid": {"mid": 0, "hd": 1, "big": 2, "thumb": 3},
-        "thumb": {"thumb": 0, "mid": 1, "hd": 2, "big": 3},
+        "best": {"hd": 0, "big": 1, "mid": 2, "compressed": 3, "thumb": 4},
+        "hd": {"hd": 0, "big": 1, "mid": 2, "compressed": 3, "thumb": 4},
+        "mid": {"mid": 0, "compressed": 1, "hd": 2, "big": 3, "thumb": 4},
+        "thumb": {"thumb": 0, "compressed": 1, "mid": 2, "hd": 3, "big": 4},
     }
     return order_map.get(prefer, order_map["best"]).get(kind, 9), kind
 
@@ -1619,12 +1684,22 @@ def _collect_conversation_images(
                 if len(heap) == limit and (row["create_time"] or 0) < heap[0][0]:
                     break
                 text, parse_status = queries.decode_content(row["message_content"])
-                if not text and row["compress_content"]:
-                    fallback, fallback_status = queries.decode_content(row["compress_content"])
-                    if fallback or parse_status == "empty":
-                        text, parse_status = fallback, "compress_content:" + fallback_status
-                    else:
+                image_meta = extract_image_meta(text)
+                fallback_text = ""
+                if (not text or image_meta is None) and row["compress_content"]:
+                    fallback_text, fallback_status = queries.decode_content(row["compress_content"])
+                    if fallback_text:
+                        fb_meta = extract_image_meta(fallback_text)
+                        if image_meta is None and fb_meta is not None:
+                            image_meta = fb_meta
+                    if not text and (fallback_text or parse_status == "empty"):
+                        text, parse_status = fallback_text, "compress_content:" + fallback_status
+                    elif "unresolved" in fallback_status:
                         parse_status += ";compress_content:" + fallback_status
+                meta_unresolved = bool(
+                    "unresolved" in parse_status
+                    or (image_meta is None and (("<img" in text) or ("<img" in fallback_text)))
+                )
                 sender = sender_map.get(row["real_sender_id"], "")
                 record: dict[str, object] = {
                     "message_id": mid,
@@ -1637,7 +1712,8 @@ def _collect_conversation_images(
                     "send_time": row["create_time"],
                     "send_time_iso_utc": wc._timestamp_to_utc_iso(row["create_time"]),
                     "parse_status": parse_status,
-                    "image_meta": extract_image_meta(text),
+                    "image_meta": image_meta,
+                    "meta_unresolved": meta_unresolved,
                     "source_db": shard.name,
                     "source_table": target_table,
                 }
@@ -1791,14 +1867,16 @@ def _locate_and_decrypt_message(
     def _has_any_size_meta() -> bool:
         return any(v is not None for v in (mid_len, hd_len, hevc_mid_len, thumb_len))
 
-    # Cache keyed by the exact Path object (plus resolved alias), storing
-    # (orig_md5, orig_format, orig_size, file_id, resolved_str).
+    # Case-insensitive stem key on Windows so Abc.dat and abc_t.dat map to one stem.
+    def _stem_key(path: Path) -> tuple[str, str]:
+        return (os.path.normcase(str(path.parent.resolve())), _dat_stem(path.name).casefold())
+
     Evidence = tuple[str, str, int, tuple[int, int], str]
     evidence_by_path: dict[Path, Evidence | None] = {}
     evidence_by_resolved: dict[Path, Evidence | None] = {}
     decrypt_budget_used = 0
     budget_exhausted = False
-    contradicted_stems: set[tuple[Path, str]] = set()
+    contradicted_stems: set[tuple[str, str]] = set()
 
     def _safe_diff(path: Path) -> float:
         try:
@@ -1854,23 +1932,24 @@ def _locate_and_decrypt_message(
                     and ev[2] == hevc_mid_len
                 )
                 if not possible_distinct_hevc:
-                    contradicted_stems.add((candidate.parent.resolve(), _dat_stem(candidate.name)))
+                    contradicted_stems.add(_stem_key(candidate))
         return ev, False
 
     def _stem_mid_contradicted(path: Path) -> tuple[bool, Path | None]:
         """Fail-closed check of whether ``path``'s stem has a contradicting mid sibling."""
-        stem_key = (path.parent.resolve(), _dat_stem(path.name))
-        if stem_key in contradicted_stems:
+        stem_id = _stem_key(path)
+        if stem_id in contradicted_stems:
             return True, None
-        mid_sibling = path.parent / f"{stem_key[1]}.dat"
-        if mid_sibling.resolve() == path.resolve():
+        raw_stem = _dat_stem(path.name)
+        mid_name = f"{raw_stem}.dat"
+        if mid_name.casefold() == path.name.casefold():
             return False, None
+        mid_sibling = path.parent / mid_name
         if not _is_usable_dat_file(mid_sibling, chat_attach_dir.resolve()):
             return False, None
         if target_md5 or mid_len is not None or hevc_mid_len is not None:
             ev, hit_budget = _inspect_candidate(mid_sibling)
             if hit_budget:
-                # Fail closed when budget prevents checking an existing mid sibling
                 return True, None
             if ev is None:
                 if target_md5:
@@ -1878,11 +1957,11 @@ def _locate_and_decrypt_message(
                 return False, None
             if target_md5 and ev[0] == target_md5:
                 return False, mid_sibling
-            if stem_key in contradicted_stems:
+            if stem_id in contradicted_stems:
                 return True, None
             exp = _expected_sizes(mid_sibling.name, ev[1])
             if exp and ev[2] not in exp:
-                contradicted_stems.add(stem_key)
+                contradicted_stems.add(stem_id)
                 return True, None
         return False, None
 
@@ -1920,17 +1999,30 @@ def _locate_and_decrypt_message(
                 return candidate
         return None
 
-    def _find_exact_size_fallback(pool: list[Path]) -> tuple[Path | None, str]:
-        if not pool or not _has_any_size_meta() or budget_exhausted or scan_truncated[0]:
+    def _find_exact_size_fallback(month_pool: list[Path], other_pool: list[Path]) -> tuple[Path | None, str]:
+        if not _has_any_size_meta() or budget_exhausted or scan_truncated[0]:
             return None, ""
+        # Evaluate eligible size candidates across both month and cross-month pools
+        # together so equal-timestamp ties across months are never hidden, while
+        # standalone thumbnails require bounded temporal proximity inside month_pool.
         shortlist: list[tuple[float, str, Path]] = []
-        for p in pool:
-            exp = _expected_sizes(p.name)
-            if exp and (peek_dat_payload_sizes(p) & exp):
-                shortlist.append((_safe_diff(p), p.name.casefold(), p))
+        for is_month, pool in ((True, month_pool), (False, other_pool)):
+            for p in pool:
+                kind = _dat_variant_kind(p.name)
+                if kind == "thumb":
+                    if not is_month:
+                        continue
+                    diff = _safe_diff(p)
+                    if diff > THUMB_EXACT_SIZE_MAX_SKEW_SECONDS:
+                        continue
+                else:
+                    diff = _safe_diff(p)
+                exp = _expected_sizes(p.name)
+                if exp and (peek_dat_payload_sizes(p) & exp):
+                    shortlist.append((diff, p.name.casefold(), p))
         shortlist.sort(key=lambda item: (item[0], item[1]))
 
-        eligible: list[tuple[float, tuple[Path, str], Path]] = []
+        eligible: list[tuple[float, tuple[str, str], Path]] = []
         best_diff: float | None = None
         for diff, _, candidate in shortlist:
             if best_diff is not None and diff > best_diff:
@@ -1955,8 +2047,7 @@ def _locate_and_decrypt_message(
                 continue
 
             if kind == "thumb":
-                stem_key = (candidate.parent.resolve(), _dat_stem(candidate.name))
-                eligible.append((diff, stem_key, candidate))
+                eligible.append((diff, _stem_key(candidate), candidate))
                 if best_diff is None:
                     best_diff = diff
                 continue
@@ -1975,8 +2066,7 @@ def _locate_and_decrypt_message(
                 if not (distinct_hd or distinct_hevc):
                     continue
 
-            stem_key = (candidate.parent.resolve(), _dat_stem(candidate.name))
-            eligible.append((diff, stem_key, candidate))
+            eligible.append((diff, _stem_key(candidate), candidate))
             if best_diff is None:
                 best_diff = diff
 
@@ -2008,13 +2098,13 @@ def _locate_and_decrypt_message(
         if matched_file is not None:
             match_method = "exact_md5"
 
-    # Tier 3: verified decrypted exact_size fallback (only when budgets were NOT exhausted)
+    # Tier 3: verified decrypted exact_size fallback across full eligible scope
     if matched_file is None and _has_any_size_meta() and not budget_exhausted and not scan_truncated[0]:
-        matched_file, match_method = _find_exact_size_fallback(month_files)
-        if matched_file is None and not budget_exhausted and not scan_truncated[0]:
-            matched_file, match_method = _find_exact_size_fallback(_get_other_months())
+        other_pool = _get_other_months()
+        if not scan_truncated[0]:
+            matched_file, match_method = _find_exact_size_fallback(month_files, other_pool)
 
-    # Tier 4: timestamp proximity fallback ONLY when message lacks identifying metadata
+    # Tier 4: timestamp proximity fallback ONLY when message genuinely has no metadata
     if matched_file is None:
         if budget_exhausted or scan_truncated[0]:
             raise RuntimeError(
@@ -2025,14 +2115,14 @@ def _locate_and_decrypt_message(
             raise RuntimeError(
                 f"本地未找到该会话当月图片目录或缓存文件（msg/attach/{chat_hash}），可能尚未在电脑微信中下载该图。"
             )
-        has_identifying_meta = bool(target_md5 or _has_any_size_meta())
+        has_identifying_meta = bool(target_md5 or _has_any_size_meta() or msg.get("meta_unresolved"))
         if not has_identifying_meta:
             proximity_candidates = sorted(
                 ((_safe_diff(p), p.name.casefold(), p) for p in month_files),
                 key=lambda item: (item[0], item[1]),
             )
             best_prox_diff: float | None = None
-            prox_hits: list[tuple[float, tuple[Path, str], Path]] = []
+            prox_hits: list[tuple[float, tuple[str, str], Path]] = []
             for diff, _, candidate in proximity_candidates:
                 if diff > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
                     break
@@ -2043,8 +2133,7 @@ def _locate_and_decrypt_message(
                     break
                 if ev is None:
                     continue
-                stem_key = (candidate.parent.resolve(), _dat_stem(candidate.name))
-                prox_hits.append((diff, stem_key, candidate))
+                prox_hits.append((diff, _stem_key(candidate), candidate))
                 if best_prox_diff is None:
                     best_prox_diff = diff
             if budget_exhausted:
@@ -2066,28 +2155,23 @@ def _locate_and_decrypt_message(
                 )
             raise RuntimeError(f"未找到与消息 #{local_id} 精确匹配的本地 .dat 图片（文件状态已变化）。")
 
-    # Bounded streaming sibling discovery sharing the same per-message scan budget
+    # O(1) direct sibling lookup seeded by matched_file (never drops verified matched_file)
     resolved_root = chat_attach_dir.resolve()
     stem = _dat_stem(matched_file.name)
     raw_siblings: list[Path] = []
-    try:
-        with os.scandir(matched_file.parent) as it:
-            for entry in it:
-                if scan_budget[0] <= 0:
-                    scan_truncated[0] = True
-                    break
-                scan_budget[0] -= 1
-                if not entry.name.lower().endswith(".dat"):
-                    continue
-                if _dat_stem(entry.name) != stem:
-                    continue
-                sib = Path(entry.path)
-                if _is_usable_dat_file(sib, resolved_root):
-                    raw_siblings.append(sib)
-    except OSError:
-        raw_siblings = [matched_file]
+    seen_sib_names: set[str] = set()
+    sibling_probes = [matched_file] + [
+        matched_file.parent / f"{stem}{suffix}.dat"
+        for suffix in ("", "_h", "_b", "_t", "_c")
+    ]
+    for sib in sibling_probes:
+        name_key = sib.name.casefold()
+        if name_key in seen_sib_names:
+            continue
+        if _is_usable_dat_file(sib, resolved_root):
+            seen_sib_names.add(name_key)
+            raw_siblings.append(sib)
 
-    # Ensure matched_file always has recorded evidence before sibling comparison
     matched_ev, _ = _inspect_candidate(matched_file)
     if matched_ev is None:
         raise RuntimeError(f"已选中的图片文件 {matched_file.name} 无法重新校验，已拒绝输出")
@@ -2152,6 +2236,33 @@ def _locate_and_decrypt_message(
         raise RuntimeError(f"图片文件 {chosen.name} 不可访问，已拒绝输出") from exc
     if current_resolved_str != expected_ev[4]:
         raise RuntimeError(f"图片文件 {chosen.name} 的实际路径在校验期间发生变化，已拒绝输出")
+
+    # When promoting a sibling, independently revalidate the original matched_file too
+    if current_resolved_str != matched_ev[4]:
+        if wc._is_reparse_path(matched_file):
+            raise RuntimeError(f"原匹配文件 {matched_file.name} 已被替换为重解析点，拒绝提升变体")
+        try:
+            matched_cur_resolved = str(matched_file.resolve())
+            recheck = decrypt_dat_file(
+                matched_file,
+                aes,
+                v2_key_box,
+                account_dir=account_dir,
+                explicit_wxid=explicit_wxid,
+                kvcomm_dir=kvcomm_dir,
+                transcode_wxgf=False,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"原匹配文件 {matched_file.name} 在变体提升前复验失败，已拒绝输出") from exc
+        recheck_tuple = (
+            str(recheck["orig_md5"]),
+            str(recheck["orig_format"]),
+            int(recheck["orig_size"]),
+            tuple(recheck["file_id"]),  # type: ignore[arg-type]
+            matched_cur_resolved,
+        )
+        if recheck_tuple != matched_ev:
+            raise RuntimeError(f"原匹配文件 {matched_file.name} 在变体提升期间发生变化，已拒绝输出")
 
     _, variant = _dat_variant_rank(chosen.name, prefer)
     dec = decrypt_dat_file(

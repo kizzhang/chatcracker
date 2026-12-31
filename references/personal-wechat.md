@@ -78,7 +78,7 @@ python scripts/wecomcracker.py image --app wechat `
   --out-dir '<全新输出目录>'
 ```
 
-- **支持的格式**：支持微信 4.x V2（`07 08 V2 08 07`）、V1（`07 08 V1 08 07`）、旧版单字节 XOR 及明文图片（JPEG/PNG/GIF/WebP/BMP/WXGF）。
+- **支持的格式**：支持微信 4.x V2（`07 08 V2 08 07`，覆盖 JPEG/PNG/GIF/WebP/BMP/WXGF）、V1（`07 08 V1 08 07`，含尾字节推断的 JPEG/PNG/GIF）、旧版单字节 XOR 及明文图片。
 - **离线密钥派生**：V2 图片密钥仅通过当前 Windows 用户的本地 `xwechat` `kvcomm` 统计文件与账号目录名在进程内存中离线派生，无需扫描 `Weixin.exe` 内存；派生出的密钥与 UIN 绝不打印、记录或落盘。若快照清单中的 `source` 不可用，可显式传入 `--account-dir`（及罕见自定义环境下的 `--kvcomm-dir` / `--wxid`）。
 - **WXGF（HEVC）转码**：部分微信 4.x 图片解密后为微信私有 `wxgf`（HEVC）容器。若系统 `PATH` 中存在 `ffmpeg`（可通过 `doctor --app wechat` 的 `ffmpeg_available` 检查，不搜索当前工作目录），脚本会按 HEVC 分段长度启发式优先尝试主视频流并转为 PNG；未安装 `ffmpeg` 时会明确提示，或可添加 `--raw-wxgf` 输出原始 `.wxgf`。
 - **安全边界**：`--out-dir` 必须尚不存在，且不得位于源账号目录、明文快照目录或其祖先目录下，也不得经过重解析点/目录联接或使用扩展/网络路径；先写入临时目录，校验后再原子发布。
