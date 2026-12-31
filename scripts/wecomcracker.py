@@ -22,6 +22,7 @@ import platform
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import sys
 import time
@@ -845,26 +846,38 @@ def _is_reparse_path(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError, OSError):
         return False
     return (
-        path.is_symlink()
+        stat.S_ISLNK(st.st_mode)
         or (hasattr(path, "is_junction") and path.is_junction())
         or bool(getattr(st, "st_file_attributes", 0) & 0x400)
     )
 
 
 def _has_reparse_component(path: Path) -> bool:
-    """Inspect every component along ``path`` without following links/junctions."""
+    """Inspect every component along ``path`` without following links/junctions.
+
+    Treats confirmed missing suffix components (ENOENT/ENOTDIR) as benign while
+    failing closed (raising ``ValueError``) on permission or I/O errors so an
+    unverifiable ancestor can never slip past output-path safety checks.
+    """
     abs_path = _canonical_local_path(path).absolute()
     parts = abs_path.parts
     if not parts:
         return False
     current = Path(parts[0])
-    if _is_reparse_path(current):
-        return True
+    components = [current]
     for part in parts[1:]:
-        current = current / part
         if part in (".", ".."):
             continue
-        if _is_reparse_path(current):
+        current = current / part
+        components.append(current)
+    for comp in components:
+        try:
+            st = os.lstat(comp)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        except OSError as exc:
+            raise ValueError(f"无法验证输出路径祖先目录的权限或重解析点状态：{comp}") from exc
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
             return True
     return False
 

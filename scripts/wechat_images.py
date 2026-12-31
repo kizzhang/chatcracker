@@ -45,6 +45,7 @@ MAX_WXGF_VPS_MARKERS = 64
 MAX_WXGF_SEGMENTS = 8
 MIN_WXGF_SEGMENT_BYTES = 16
 MAX_IMAGE_XML_CHARS = 500_000
+MAX_IMAGE_ZSTD_FRAMES = 64
 MAX_XML_INT_DIGITS = 18
 MAX_XML_ELEMENTS = 4096
 MAX_XML_ATTRS = 4096
@@ -493,14 +494,15 @@ def _validate_gif(data: bytes) -> bool:
 
 
 def _is_valid_vp8_payload(data: bytes, offset: int, size: int) -> bool:
-    if size < 10 or offset + size > len(data):
+    if size < 11 or offset + size > len(data):
         return False
     # RFC 6386 §9.1 / RFC 9649: WebP VP8 chunks must be keyframes with start code 9d 01 2a
-    # and a first-partition length that fits inside the chunk payload.
+    # and a non-empty first partition that fits inside the chunk payload.
     frame_tag = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16)
+    first_part_size = frame_tag >> 5
     if (frame_tag & 0x01) != 0 or data[offset + 3 : offset + 6] != b"\x9d\x01\x2a":
         return False
-    if 10 + (frame_tag >> 5) > size:
+    if first_part_size == 0 or 10 + first_part_size > size:
         return False
     w_raw, h_raw = struct.unpack_from("<HH", data, offset + 6)
     return (w_raw & 0x3FFF) > 0 and (h_raw & 0x3FFF) > 0
@@ -732,6 +734,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     i = 0
     n = len(body)
     tags_seen = 0
+    elements_seen = 0
+    attrs_seen = 0
     had_truncated_img = False
 
     while i < n:
@@ -779,6 +783,10 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
         if i < n and not (body[i].isspace() or body[i] in (">", "/")):
             return {}, True, False
 
+        elements_seen += 1
+        if elements_seen > MAX_XML_ELEMENTS:
+            return {}, True, False
+
         is_img = tag_name == "img"
         if is_img:
             tags_seen += 1
@@ -813,6 +821,9 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
                 return {}, True, False
             attr_m = _XML_ATTR_NAME_RE.match(body, i)
             if not attr_m:
+                return {}, True, False
+            attrs_seen += 1
+            if attrs_seen > MAX_XML_ATTRS:
                 return {}, True, False
             attr_name = attr_m.group(0).lower()
             i = attr_m.end()
@@ -902,22 +913,25 @@ def _parse_xml_img_attrs_expat(xml_body: str) -> tuple[dict[str, str], bool]:
 
 
 def _decode_image_content(value: object) -> tuple[str, str, bool]:
-    """Decode message/compress content for image metadata, checking size BEFORE redaction.
+    """Decode raw message/compress content strictly in memory for allowlisted XML parsing.
 
-    Returns ``(redacted_text, parse_status, oversized)``. Preserves ``queries.decode_content``
-    semantics while preventing credential redaction from shrinking an oversized XML payload
-    below ``MAX_IMAGE_XML_CHARS``.
+    Returns ``(raw_text, parse_status, oversized)``. Never emits ``raw_text``; callers
+    extract only allowlisted non-sensitive fields (32-hex ``md5`` and positive integer
+    dimensions/lengths). Bounds compressed input size, Zstandard frame count, and
+    incremental chunk copies so concatenated empty frames cannot cause quadratic work.
     """
     if value is None or value == "" or value == b"":
         return "", "empty", False
     if isinstance(value, str):
         if len(value) > MAX_IMAGE_XML_CHARS:
             return "", "oversized_unresolved", True
-        return queries.redact(value), "utf8", False
+        return value, "utf8", False
     if not isinstance(value, bytes):
         return "", "unsupported_value", False
     status = "utf8"
     max_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
+    if len(value) > max_bytes:
+        return "", "oversized_unresolved", True
     if value.startswith(b"\x28\xb5\x2f\xfd"):
         try:
             from compression.zstd import ZstdDecompressor
@@ -926,34 +940,49 @@ def _decode_image_content(value: object) -> tuple[str, str, bool]:
         try:
             chunks: list[bytes] = []
             total = 0
-            remaining = value
-            while remaining:
-                decompressor = ZstdDecompressor()
-                chunk = decompressor.decompress(remaining, max_length=max_bytes - total + 1)
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > max_bytes:
-                    return "", "oversized_unresolved", True
-                if not decompressor.eof:
+            mv = memoryview(value)
+            pos = 0
+            frames = 0
+            in_chunk = 65536
+            while pos < len(mv):
+                frames += 1
+                if frames > MAX_IMAGE_ZSTD_FRAMES:
                     return "", "zstd_unresolved", False
-                remaining = decompressor.unused_data
+                decompressor = ZstdDecompressor()
+                while not decompressor.eof:
+                    if pos >= len(mv):
+                        return "", "zstd_unresolved", False
+                    end = min(pos + in_chunk, len(mv))
+                    chunk = decompressor.decompress(mv[pos:end], max_length=max_bytes - total + 1)
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return "", "oversized_unresolved", True
+                    if decompressor.eof:
+                        pos = end - len(decompressor.unused_data)
+                    else:
+                        pos = end
             value = b"".join(chunks)
             status = "zstd"
         except Exception:
             return "", "zstd_unresolved", False
-    elif len(value) > max_bytes:
-        return "", "oversized_unresolved", True
     try:
         decoded = value.decode("utf-8")
     except UnicodeDecodeError:
         return "", "binary_unresolved", False
     if len(decoded) > MAX_IMAGE_XML_CHARS:
         return "", "oversized_unresolved", True
-    return queries.redact(decoded), status, False
+    return decoded, status, False
 
 
 def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool, bool]:
-    """Extract allowlisted image metadata and report ``(meta, conflict_or_rejected, incomplete)``."""
+    """Extract allowlisted image metadata directly from bounded in-memory XML.
+
+    Never emits ``raw_text`` and does not run credential redaction prior to XML
+    parsing (so comments like ``<!-- key=" --><img .../>`` cannot erase real
+    markup); only validated 32-hex ``md5`` and positive integer fields are kept.
+    Returns ``(meta, conflict_or_rejected, incomplete)``.
+    """
     if not raw_text:
         return None, False, False
     if len(raw_text) > MAX_IMAGE_XML_CHARS:
@@ -961,20 +990,17 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
     upper_raw = raw_text.upper()
     if "<!DOCTYPE" in upper_raw or "<!ENTITY" in upper_raw:
         return None, True, True
-    if "<img" not in raw_text.lower():
-        return None, False, False
-    body = queries.redact(raw_text)
-    if len(body) > MAX_IMAGE_XML_CHARS:
-        return None, True, True
+    body = raw_text
     if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
         if head.strip() and "<" in tail:
             body = tail
+    has_img_hint = "<img" in body.lower()
+    looks_like_xml = body.lstrip().startswith("<")
+    if not has_img_hint and not looks_like_xml:
+        return None, False, False
     start = body.find("<")
     if start < 0:
-        return None, True, True
-    upper = body.upper()
-    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
         return None, True, True
 
     attrs: dict[str, str] = {}
@@ -995,15 +1021,18 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         md5_val = md5_raw.strip().lower()
         if re.fullmatch(r"[0-9a-f]{32}", md5_val):
             meta["md5"] = md5_val
-        elif md5_val:
+        elif md5_raw != "":
             incomplete = True
     for dst, src in _XML_INT_FIELDS:
-        raw_num = (attrs.get(src) or "").strip()
+        raw_orig = attrs.get(src)
+        if raw_orig is None:
+            continue
+        raw_num = raw_orig.strip()
         if raw_num.isascii() and raw_num.isdigit() and len(raw_num) <= MAX_XML_INT_DIGITS:
             parsed = int(raw_num)
             if parsed > 0:
                 meta[dst] = parsed
-        elif raw_num and src in _XML_IDENT_KEYS:
+        elif raw_orig != "" and src in _XML_IDENT_KEYS:
             incomplete = True
     return (meta or None), False, incomplete
 
@@ -1706,15 +1735,20 @@ def convert_wxgf_to_png(wxgf_bytes: bytes) -> bytes:
     raise RuntimeError(f"WXGF（HEVC）转码 PNG 失败：{last_error or '解码输出无效'}")
 
 
-def peek_dat_payload_sizes(dat_path: Path) -> set[int]:
+def peek_dat_payload_sizes(dat_path: Path, *, error_flag: list[bool] | None = None) -> set[int]:
     """O(1) header inspection returning candidate decrypted payload sizes."""
-    if wc._is_reparse_path(dat_path):
+    state, st = _lstat_path_state(dat_path)
+    if state != "file" or st is None:
+        if state in ("reparse", "error") and error_flag is not None:
+            error_flag[0] = True
         return set()
     try:
-        file_size = dat_path.stat().st_size
+        file_size = st.st_size
         with dat_path.open("rb") as stream:
             hdr = stream.read(15)
     except OSError:
+        if error_flag is not None:
+            error_flag[0] = True
         return set()
     if len(hdr) >= 15 and hdr[:6] in (DAT_V1_MAGIC, DAT_V2_MAGIC):
         _, aes_size, xor_size = struct.unpack_from("<6sII", hdr, 0)
@@ -1953,7 +1987,8 @@ def decrypt_dat_file(
     kvcomm_dir: Path | None = None,
     transcode_wxgf: bool = True,
 ) -> dict[str, object]:
-    if wc._is_reparse_path(dat_path):
+    state, _ = _lstat_path_state(dat_path)
+    if state == "reparse":
         raise ValueError(f"拒绝读取重解析点图片文件：{dat_path.name}")
     with dat_path.open("rb") as stream:
         st = os.fstat(stream.fileno())
@@ -2085,10 +2120,8 @@ def _collect_conversation_images(
     target_table = "Msg_" + chat_hash
 
     heap: list[tuple] = []
-    serial = 0
     for shard in queries.shards(root):
         with closing(backend.ro_open(shard)) as conn:
-            conn.row_factory = sqlite3.Row
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -2098,11 +2131,7 @@ def _collect_conversation_images(
             }
             if target_table not in tables:
                 continue
-            sender_map = {
-                row[0]: queries.as_text(row[1])
-                for row in conn.execute("SELECT rowid,user_name FROM Name2Id")
-            }
-            filters: list[str] = []
+            filters: list[str] = ["(typeof(local_type)='integer' AND (local_type & 4294967295)=3)"]
             params: list[object] = []
             if local_id is not None:
                 filters.append("local_id=?")
@@ -2113,22 +2142,50 @@ def _collect_conversation_images(
             if until is not None:
                 filters.append("create_time<=?")
                 params.append(until)
+            # Stream lightweight identity/ordering columns only (no ORDER BY temp B-tree,
+            # so raw message_content / compress_content never spill into SQLite temp storage).
             sql = (
-                "SELECT * FROM "
+                "SELECT rowid,local_id,server_id,real_sender_id,create_time,sort_seq FROM "
                 + queries.quote(target_table)
-                + (" WHERE " + " AND ".join(filters) if filters else "")
-                + " ORDER BY create_time DESC,sort_seq DESC,local_id DESC"
+                + " WHERE "
+                + " AND ".join(filters)
             )
-            for row in conn.execute(sql, params):
-                raw_type = row["local_type"]
-                if not isinstance(raw_type, int) or (raw_type & 0xFFFFFFFF) != 3:
-                    continue
-                mid = f"{shard.name}:{target_table}:{row['local_id']}"
+            for rowid, row_local_id, server_id, real_sender_id, create_time, sort_seq in conn.execute(sql, params):
+                mid = f"{shard.name}:{target_table}:{row_local_id}"
                 if message_id is not None and mid != message_id:
                     continue
-                if len(heap) == limit and (row["create_time"] or 0) < heap[0][0]:
-                    break
-                text, primary_status, primary_oversized = _decode_image_content(row["message_content"])
+                item = (
+                    create_time or 0,
+                    sort_seq or 0,
+                    row_local_id or 0,
+                    shard.name,
+                    target_table,
+                    rowid,
+                    (shard, rowid, mid, row_local_id, server_id, real_sender_id, create_time),
+                )
+                if len(heap) < limit:
+                    heapq.heappush(heap, item)
+                elif item[:6] > heap[0][:6]:
+                    heapq.heapreplace(heap, item)
+
+    selected_winners = [item[-1] for item in sorted(heap, reverse=True)]
+    winners_by_shard: dict[Path, list[tuple]] = {}
+    for entry in selected_winners:
+        winners_by_shard.setdefault(entry[0], []).append(entry)
+
+    record_by_key: dict[tuple[str, int], dict[str, object]] = {}
+    for shard, entries in winners_by_shard.items():
+        with closing(backend.ro_open(shard)) as conn:
+            sender_map = {
+                row[0]: queries.as_text(row[1])
+                for row in conn.execute("SELECT rowid,user_name FROM Name2Id")
+            }
+            body_sql = "SELECT message_content,compress_content FROM " + queries.quote(target_table) + " WHERE rowid=?"
+            for _, rowid, mid, row_local_id, server_id, real_sender_id, create_time in entries:
+                body_row = conn.execute(body_sql, (rowid,)).fetchone()
+                msg_raw = body_row[0] if body_row is not None else None
+                comp_raw = body_row[1] if body_row is not None else None
+                text, primary_status, primary_oversized = _decode_image_content(msg_raw)
                 primary_meta, primary_conflict, primary_incomplete = _extract_image_meta_with_status(text)
                 if primary_oversized:
                     primary_conflict = True
@@ -2138,9 +2195,9 @@ def _collect_conversation_images(
                 fallback_meta: dict[str, object] | None = None
                 fallback_conflict = False
                 fallback_incomplete = False
-                has_fallback_raw = row["compress_content"] is not None and row["compress_content"] not in ("", b"")
+                has_fallback_raw = comp_raw is not None and comp_raw not in ("", b"")
                 if has_fallback_raw:
-                    fallback_text, fallback_status, fallback_oversized = _decode_image_content(row["compress_content"])
+                    fallback_text, fallback_status, fallback_oversized = _decode_image_content(comp_raw)
                     if fallback_text:
                         fallback_meta, fallback_conflict, fallback_incomplete = _extract_image_meta_with_status(fallback_text)
                     if fallback_oversized:
@@ -2196,40 +2253,25 @@ def _collect_conversation_images(
                         )
                     )
                 )
-                sender = sender_map.get(row["real_sender_id"], "")
-                record: dict[str, object] = {
+                sender = sender_map.get(real_sender_id, "")
+                record_by_key[(shard.name, rowid)] = {
                     "message_id": mid,
-                    "local_id": row["local_id"],
-                    "server_id": row["server_id"],
+                    "local_id": row_local_id,
+                    "server_id": server_id,
                     "conversation_id": resolved_cid,
                     "conversation_name": resolved_name,
                     "sender_id": sender,
                     "sender_name": names.get(sender, sender),
-                    "send_time": row["create_time"],
-                    "send_time_iso_utc": wc._timestamp_to_utc_iso(row["create_time"]),
+                    "send_time": create_time,
+                    "send_time_iso_utc": wc._timestamp_to_utc_iso(create_time),
                     "parse_status": parse_status,
                     "image_meta": image_meta,
                     "meta_unresolved": meta_unresolved,
                     "source_db": shard.name,
                     "source_table": target_table,
                 }
-                serial += 1
-                heapq.heappush(
-                    heap,
-                    (
-                        row["create_time"] or 0,
-                        row["sort_seq"] or 0,
-                        row["local_id"] or 0,
-                        shard.name,
-                        target_table,
-                        serial,
-                        record,
-                    ),
-                )
-                if len(heap) > limit:
-                    heapq.heappop(heap)
 
-    records = [item[-1] for item in sorted(heap, reverse=True)]
+    records = [record_by_key[(entry[0].name, entry[1])] for entry in selected_winners]
     return status, chat_hash, resolved_cid, resolved_name, records
 
 
@@ -2430,10 +2472,12 @@ def _locate_and_decrypt_message(
     budget_exhausted = False
     contradicted_stems: set[tuple[str, str]] = set()
 
-    def _safe_diff(path: Path) -> float:
+    def _safe_diff(path: Path, *, track_error: bool = True) -> float:
         try:
             return abs(path.stat().st_mtime - send_time)
         except OSError:
+            if track_error:
+                scan_truncated[0] = True
             return float("inf")
 
     def _inspect_candidate(candidate: Path) -> tuple[Evidence | None, bool]:
@@ -2444,6 +2488,7 @@ def _locate_and_decrypt_message(
         try:
             resolved = candidate.resolve()
         except OSError:
+            scan_truncated[0] = True
             evidence_by_path[candidate] = None
             return None, False
         if resolved in evidence_by_resolved:
@@ -2471,6 +2516,9 @@ def _locate_and_decrypt_message(
                 tuple(dec["file_id"]),  # type: ignore[arg-type]
                 str(resolved),
             )
+        except OSError:
+            scan_truncated[0] = True
+            ev = None
         except Exception:
             ev = None
         evidence_by_path[candidate] = ev
@@ -2498,11 +2546,24 @@ def _locate_and_decrypt_message(
         if mid_name.casefold() == path.name.casefold():
             return False, None
         mid_sibling = path.parent / mid_name
-        if not _is_usable_dat_file(mid_sibling, chat_attach_dir.resolve()):
+        mid_state, mid_st = _lstat_path_state(mid_sibling)
+        if mid_state == "missing":
             return False, None
+        if mid_state in ("reparse", "error"):
+            scan_truncated[0] = True
+            return True, None
+        if mid_state != "file" or mid_st is None or mid_st.st_size < 16:
+            return False, None
+        try:
+            if chat_attach_dir.resolve() not in mid_sibling.resolve().parents:
+                scan_truncated[0] = True
+                return True, None
+        except OSError:
+            scan_truncated[0] = True
+            return True, None
         if target_md5 or mid_len is not None or hevc_mid_len is not None:
             ev, hit_budget = _inspect_candidate(mid_sibling)
-            if hit_budget:
+            if hit_budget or scan_truncated[0]:
                 return True, None
             if ev is None:
                 if target_md5:
@@ -2525,7 +2586,7 @@ def _locate_and_decrypt_message(
         for p in pool:
             is_thumb = 1 if _dat_variant_kind(p.name) == "thumb" else 0
             exp = _expected_sizes(p.name)
-            if exp and (peek_dat_payload_sizes(p) & exp):
+            if exp and (peek_dat_payload_sizes(p, error_flag=scan_truncated) & exp):
                 shortlist.append((is_thumb, _safe_diff(p), p.name.casefold(), p))
         shortlist.sort(key=lambda item: (item[0], item[1], item[2]))
         for _, _, _, candidate in shortlist:
@@ -2572,8 +2633,10 @@ def _locate_and_decrypt_message(
                 if diff > EXACT_SIZE_MAX_SKEW_SECONDS:
                     continue
                 exp = _expected_sizes(p.name)
-                if exp and (peek_dat_payload_sizes(p) & exp):
+                if exp and (peek_dat_payload_sizes(p, error_flag=scan_truncated) & exp):
                     shortlist.append((diff, p.name.casefold(), p))
+        if scan_truncated[0]:
+            return None, ""
         shortlist.sort(key=lambda item: (item[0], item[1]))
 
         eligible: list[tuple[float, tuple[str, str], Path]] = []
@@ -2583,7 +2646,7 @@ def _locate_and_decrypt_message(
                 break
             kind = _dat_variant_kind(candidate.name)
             ev, hit_budget = _inspect_candidate(candidate)
-            if hit_budget:
+            if hit_budget or scan_truncated[0]:
                 return None, ""
             if ev is None:
                 continue
@@ -2593,7 +2656,7 @@ def _locate_and_decrypt_message(
                 continue
 
             contradicted, exact_mid = _stem_mid_contradicted(candidate)
-            if budget_exhausted:
+            if budget_exhausted or scan_truncated[0]:
                 return None, ""
             if exact_mid is not None:
                 return exact_mid, "exact_md5"
@@ -2688,6 +2751,11 @@ def _locate_and_decrypt_message(
                 ((_safe_diff(p), p.name.casefold(), p) for p in month_files),
                 key=lambda item: (item[0], item[1]),
             )
+            if scan_truncated[0]:
+                raise RuntimeError(
+                    f"消息 #{local_id} 的本地图片候选扫描不完整或存在访问失败，拒绝仅凭时间戳猜测匹配；"
+                    "请缩小范围或使用 --dat 直接指定文件。"
+                )
             best_prox_diff: float | None = None
             prox_hits: list[tuple[float, tuple[str, str], Path]] = []
             for diff, _, candidate in proximity_candidates:
@@ -2696,16 +2764,16 @@ def _locate_and_decrypt_message(
                 if best_prox_diff is not None and diff > best_prox_diff:
                     break
                 ev, hit_budget = _inspect_candidate(candidate)
-                if hit_budget:
+                if hit_budget or scan_truncated[0]:
                     break
                 if ev is None:
                     continue
                 prox_hits.append((diff, _stem_key(candidate), candidate))
                 if best_prox_diff is None:
                     best_prox_diff = diff
-            if budget_exhausted:
+            if budget_exhausted or scan_truncated[0]:
                 raise RuntimeError(
-                    f"消息 #{local_id} 的本地图片候选解密次数达到预算上限（{MAX_CANDIDATE_DECRYPTS_PER_MESSAGE}），拒绝盲目猜测。"
+                    f"消息 #{local_id} 的本地图片候选扫描不完整或解密次数达到预算上限，拒绝盲目猜测。"
                 )
             if prox_hits:
                 if len({item[1] for item in prox_hits}) > 1:
@@ -2715,7 +2783,7 @@ def _locate_and_decrypt_message(
                 matched_file = prox_hits[0][2]
                 match_method = f"timestamp_proximity_{int(prox_hits[0][0])}s"
         if matched_file is None:
-            closest_val = min(_safe_diff(p) for p in month_files)
+            closest_val = min(_safe_diff(p, track_error=False) for p in month_files)
             if math.isfinite(closest_val):
                 raise RuntimeError(
                     f"未找到与消息 #{local_id} 精确匹配的本地 .dat 图片（当月最近文件时间差 {int(closest_val)} 秒）。"
@@ -2790,16 +2858,21 @@ def _locate_and_decrypt_message(
         sib_kind = _dat_variant_kind(sib.name)
         sib_exp = _expected_sizes(sib.name, sib_fmt)
         if match_method == "exact_md5":
-            # Different-digest sibling over an exact_md5 match requires complete metadata
-            # and explicit, distinct variant evidence compared against both matched_size and mid_len.
+            # Different-digest sibling over an exact_md5 match requires complete metadata,
+            # an uncontradicted stem mid image, and explicit distinct variant evidence.
             if meta_unresolved or not _has_distinct_variant_evidence(sib.name, sib_kind, sib_fmt, sib_size):
+                continue
+            contradicted, _ = _stem_mid_contradicted(sib)
+            if contradicted or budget_exhausted or scan_truncated[0]:
                 continue
             eligible_siblings.append(sib)
             continue
         if match_method == "exact_size":
             # Size-only promotion requires both independent matching variant metadata
             # and bounded temporal proximity (<= 7d).
-            if _safe_diff(sib) > EXACT_SIZE_MAX_SKEW_SECONDS:
+            if _stem_key(sib) in contradicted_stems:
+                continue
+            if _safe_diff(sib, track_error=False) > EXACT_SIZE_MAX_SKEW_SECONDS:
                 continue
             if not sib_exp or sib_size not in sib_exp:
                 continue
