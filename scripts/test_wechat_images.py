@@ -394,6 +394,9 @@ class WeChatImageTests(unittest.TestCase):
             'junk<msg>a & b<img length="800"/></msg>',
             'junk<msg><im',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>',
+            'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600">',
+            'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"',
+            'md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" url="http:\n<msg><img length="800"/></msg>',
             'img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><quote><img length="1600"/></quote>',
             '<![CDATA[junk]]><msg><img length="800"/></msg>',
@@ -403,7 +406,7 @@ class WeChatImageTests(unittest.TestCase):
             '<quote><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></quote>',
         ):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True), f"must reject {bad_xml!r}")
-        for benign_non_xml in ("[image]", "[图片]", "wxid_sender:\n[image]"):
+        for benign_non_xml in ("[image]", "[图片]", "wxid_sender:\n[image]", "wxid_sender:\r\n[图片]"):
             self.assertEqual(img._extract_image_meta_with_status(benign_non_xml), (None, False, False))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
         self.assertEqual(img._extract_image_meta_with_status(bom_cdata), (None, False, False))
@@ -940,6 +943,7 @@ class WeChatImageTests(unittest.TestCase):
                 dummy_file / "db_storage",
                 dummy_file / "sub" / "db_storage",
                 dummy_file / ".." / account_a.name / "db_storage",
+                dummy_file / ".." / junc_orig.name / "db_storage",
                 file_db_parent / "db_storage",
             ):
                 (snap / "snapshot_manifest.json").write_text(manifest_with_dbs(db, file_src), encoding="utf-8")
@@ -1704,14 +1708,22 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(27,2700,1,?,20,3,?,?)",
                     (send_time + 116, "junk<msg><im", f'<msg><img length="{len(mid_jpg)}"/></msg>'),
                 )
-                # Duplicate exact message_id (same shard, table, and local_id)
+                c.execute(
+                    f"INSERT INTO {table} VALUES(29,2900,1,?,23,3,?,NULL)",
+                    (send_time + 119, f'img md5="{"a" * 32}" length="{len(mid_jpg)}">'),
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(30,3000,1,?,24,3,?,?)",
+                    (send_time + 120, f'img md5="{"a" * 32}" length="{len(mid_jpg)}">', f'<msg><img length="{len(mid_jpg)}"/></msg>'),
+                )
+                # Duplicate exact message_id (same shard, table, and local_id) with distinct timestamps
                 c.execute(
                     f"INSERT INTO {table} VALUES(28,2801,1,?,21,3,?,NULL)",
                     (send_time + 117, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
                 )
                 c.execute(
                     f"INSERT INTO {table} VALUES(28,2802,1,?,22,3,?,NULL)",
-                    (send_time + 118, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
+                    (send_time + 125, f'<msg><img md5="{mid_md5}" length="{len(mid_jpg)}"/></msg>'),
                 )
             _, _, _, _, merged_recs = img._collect_conversation_images(snap, "alice", local_id=9, limit=5)
             self.assertEqual(merged_recs[0]["image_meta"]["md5"], mid_md5)
@@ -1719,22 +1731,45 @@ class WeChatImageTests(unittest.TestCase):
             _, _, _, _, quoted_cross_recs = img._collect_conversation_images(snap, "alice", local_id=25, limit=5)
             self.assertIsNone(quoted_cross_recs[0]["image_meta"])
             self.assertTrue(quoted_cross_recs[0]["meta_unresolved"])
-            for junk_lid in (26, 27):
+            for junk_lid in (26, 27, 29, 30):
                 _, _, _, _, junk_recs = img._collect_conversation_images(snap, "alice", local_id=junk_lid, limit=5)
                 self.assertIsNone(junk_recs[0]["image_meta"])
                 self.assertTrue(junk_recs[0]["meta_unresolved"])
                 with self.assertRaisesRegex(RuntimeError, "未完整解析"):
                     img._locate_and_decrypt_message(junk_recs[0], chat_hash, account_dir, self.aes, [None], kvcomm_dir=kvcomm)
-            with self.assertRaisesRegex(ValueError, "多条相同的 message_id"):
+            # Duplicate exact message_id rejected both with and without --since/--until boundaries
+            for dup_since, dup_until in (
+                (None, None),
+                (send_time + 120, None),
+                (None, send_time + 120),
+            ):
+                with self.assertRaisesRegex(ValueError, "多条相同的 message_id"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            message_id=f"message_0.db:{table}:28",
+                            since=dup_since,
+                            until=dup_until,
+                            list_only=False,
+                            dat=None,
+                            out_dir=str(root / "dup_mid_out"),
+                            kvcomm_dir=str(kvcomm),
+                        )
+                    )
+            # Unique exact message_id still honors --since/--until boundaries after uniqueness check
+            with self.assertRaisesRegex(RuntimeError, "未找到匹配的图片消息"):
                 q.dispatch(
                     Namespace(
                         command="image",
                         decrypted_dir=str(snap),
                         conversation_id="alice",
-                        message_id=f"message_0.db:{table}:28",
+                        message_id=f"message_0.db:{table}:7",
+                        since=send_time + 1000,
                         list_only=False,
                         dat=None,
-                        out_dir=str(root / "dup_mid_out"),
+                        out_dir=str(root / "mid_out_of_range"),
                         kvcomm_dir=str(kvcomm),
                     )
                 )

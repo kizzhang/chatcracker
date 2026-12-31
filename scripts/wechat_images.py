@@ -1041,12 +1041,18 @@ def _decode_image_content(value: object) -> tuple[str, str, bool]:
     return decoded, status, False
 
 
+_BENIGN_IMAGE_PLACEHOLDER_RE = re.compile(r"^\[[^<>\r\n=\"':/\\]{1,32}\]$")
+
+
 def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool, bool]:
     """Extract allowlisted image metadata directly from bounded in-memory XML.
 
     Never emits ``raw_text`` and does not run credential redaction prior to XML
     parsing (so comments like ``<!-- key=" --><img .../>`` cannot erase real
     markup); only validated 32-hex ``md5`` and positive integer fields are kept.
+    Non-empty non-XML text other than short bracketed placeholders (e.g.
+    ``[image]`` / ``[图片]``) fails closed as unresolved so truncated or garbled
+    image metadata can never authorize weak timestamp matching.
     Returns ``(meta, conflict_or_rejected, incomplete)``.
     """
     if not raw_text:
@@ -1063,13 +1069,13 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
         prefix_m = re.match(r"^[^\s<>\"'=:]+:\r?\n", body)
         if prefix_m:
             tail_clean = body[prefix_m.end() :].lstrip("\ufeff \t\r\n")
-            if tail_clean.startswith("<"):
+            if tail_clean.startswith("<") or _BENIGN_IMAGE_PLACEHOLDER_RE.fullmatch(tail_clean.strip()):
                 body = tail_clean
     looks_like_xml = body.startswith("<")
     if not looks_like_xml:
-        if "<" in body or "/>" in body:
-            return None, True, True
-        return None, False, False
+        if _BENIGN_IMAGE_PLACEHOLDER_RE.fullmatch(body.strip()):
+            return None, False, False
+        return None, True, True
 
     attrs: dict[str, str] = {}
     conflict = False
@@ -1354,27 +1360,44 @@ def _resolve_verified_local_root(path: Path, error_message: str) -> Path:
     return resolved
 
 
-def _assert_no_non_dir_component(path: Path, error_message: str) -> None:
-    """Verify no existing component along ``path`` (walking ``..`` lexically) is a non-directory or reparse point."""
+def _assert_no_non_dir_component(
+    path: Path,
+    error_message: str,
+    *,
+    stop_at_reparse: bool = False,
+) -> None:
+    """Verify no existing component along ``path`` (walking ``..`` lexically) is a non-directory.
+
+    When ``stop_at_reparse`` is ``True``, returns once a reparse component is reached
+    (so the caller can strictly resolve and validate the reparse target) while still
+    rejecting any regular-file component encountered before it (such as ``file\\..\\junc``).
+    """
     abs_path = wc._canonical_local_path(path).absolute()
     parts = abs_path.parts
     if not parts:
         raise ValueError(error_message)
 
-    def _check_dir_or_missing(comp: Path) -> bool:
+    def _check_dir_or_missing(comp: Path) -> str:
         try:
             st = os.lstat(comp)
         except FileNotFoundError:
-            return False
+            return "missing"
         except OSError as exc:
             raise ValueError(error_message) from exc
         attrs = getattr(st, "st_file_attributes", 0)
-        if stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400) or not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or bool(attrs & 0x400):
+            if stop_at_reparse:
+                return "reparse"
             raise ValueError(error_message)
-        return True
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(error_message)
+        return "dir"
 
     stack: list[str] = [parts[0]]
-    missing_depth: int | None = None if _check_dir_or_missing(Path(parts[0])) else 1
+    first_state = _check_dir_or_missing(Path(parts[0]))
+    if first_state == "reparse":
+        return
+    missing_depth: int | None = None if first_state == "dir" else 1
     for part in parts[1:]:
         if part == ".":
             continue
@@ -1388,7 +1411,10 @@ def _assert_no_non_dir_component(path: Path, error_message: str) -> None:
         if missing_depth is not None:
             continue
         comp = Path(stack[0]).joinpath(*stack[1:])
-        if not _check_dir_or_missing(comp):
+        state = _check_dir_or_missing(comp)
+        if state == "reparse":
+            return
+        if state == "missing":
             missing_depth = len(stack)
 
 
@@ -1426,18 +1452,23 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
     account_root = _account_root_lexical(canon)
     roots: list[Path] = [account_root]
     resolved_account: Path | None = None
+    _assert_no_non_dir_component(
+        account_root,
+        "快照清单中的原账号路径指向非目录对象或不可验证，已拒绝输出明文",
+        stop_at_reparse=True,
+    )
     if wc._has_reparse_component(account_root):
         resolved_account = _resolve_verified_local_root(
             account_root,
             "快照清单中的原账号目录重定向目标不可访问或不受支持，已拒绝输出明文",
         )
         roots.append(resolved_account)
-    else:
-        _assert_no_non_dir_component(
-            account_root,
-            "快照清单中的原账号路径指向非目录对象或不可验证，已拒绝输出明文",
-        )
 
+    _assert_no_non_dir_component(
+        canon,
+        "快照清单中的源数据库路径指向非目录对象或不可验证，已拒绝输出明文",
+        stop_at_reparse=True,
+    )
     if wc._has_reparse_component(canon):
         canon_norm = Path(os.path.normpath(str(canon.absolute())))
         base_account = resolved_account if resolved_account is not None else account_root
@@ -1457,11 +1488,6 @@ def _manifest_account_roots_for_protection(decrypted_dir: Path) -> list[Path]:
                 and resolved_source.parent != Path(resolved_source.anchor)
             ):
                 roots.append(resolved_source.parent)
-    else:
-        _assert_no_non_dir_component(
-            canon,
-            "快照清单中的源数据库路径指向非目录对象或不可验证，已拒绝输出明文",
-        )
 
     deduped: list[Path] = []
     seen_norm: set[str] = set()
@@ -3570,7 +3596,10 @@ def dispatch(args) -> int:
     else:
         limit = req_limit
 
-    fetch_limit = max(limit, 2) if ((local_id is not None or message_id is not None) and not list_only) else limit
+    exact_export = bool(not list_only and (local_id is not None or message_id is not None))
+    fetch_limit = max(limit, 2) if exact_export else limit
+    if since is not None and until is not None and since > until:
+        raise ValueError("--since 不能大于 --until")
 
     snap_db_dir = directory / "db"
     initial_snap_db_resolved: Path | None = None
@@ -3580,13 +3609,15 @@ def dispatch(args) -> int:
             "无法验证快照 db 目录的本地路径，已拒绝输出明文",
         )
 
+    # Establish exact-message/local-id uniqueness independently of time filters
+    # before applying --since/--until to the unique record.
     status, chat_hash, resolved_cid, resolved_name, records = _collect_conversation_images(
         directory,
         conversation,
         local_id=local_id,
         message_id=message_id,
-        since=since,
-        until=until,
+        since=None if exact_export else since,
+        until=None if exact_export else until,
         limit=fetch_limit,
     )
 
@@ -3627,6 +3658,15 @@ def dispatch(args) -> int:
         raise ValueError(
             f"local_id={local_id} 在快照中存在多条匹配记录，请改用 --message-id 精确指定（同分片重复时请改用 --dat）：{ids}"
         )
+    if exact_export and records and (since is not None or until is not None):
+        rec_ct = records[0].get("send_time")
+        if (
+            not isinstance(rec_ct, int)
+            or isinstance(rec_ct, bool)
+            or (since is not None and rec_ct < since)
+            or (until is not None and rec_ct > until)
+        ):
+            records = []
 
     if not out_dir_arg:
         raise ValueError("解密模式必须指定全新的 --out-dir 输出目录（仅列出图片请使用 --list）")
