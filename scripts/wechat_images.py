@@ -47,6 +47,7 @@ MIN_WXGF_SEGMENT_BYTES = 16
 MAX_IMAGE_XML_CHARS = 500_000
 MAX_XML_INT_DIGITS = 18
 MAX_CONTAINER_CHUNKS = 65_536
+MAX_BMP_RLE_OPS = 1_000_000
 TIMESTAMP_FALLBACK_WINDOW_SECONDS = 900
 EXACT_SIZE_MAX_SKEW_SECONDS = 7 * 86400
 MAX_ATTACH_SCAN_ENTRIES = 10_000
@@ -74,6 +75,8 @@ _XML_INT_FIELDS = (
     ("hd_height", "cdnhdheight"),
 )
 _XML_FALLBACK_KEYS = ("md5",) + tuple(src for _, src in _XML_INT_FIELDS)
+_XML_IDENT_KEYS = frozenset({"md5", "length", "hdlength", "hevc_mid_size", "cdnthumblength"})
+_XML_ATTR_NAME_RE = re.compile(r"[A-Za-z_:][A-Za-z0-9_.:-]*")
 _MESSAGE_ID_RE = re.compile(r"^(?:message|biz_message)_[0-9]+\.db:Msg_[0-9a-f]{32}:[0-9]+$")
 
 _WIN_PROC_API_READY = False
@@ -336,6 +339,7 @@ def _validate_jpeg(data: bytes) -> bool:
     pos = 2
     segments = 0
     has_sof = False
+    sof_component_ids: set[int] = set()
     has_scan_data = False
     length = len(data)
     while pos < length and segments < MAX_CONTAINER_CHUNKS:
@@ -358,13 +362,36 @@ def _validate_jpeg(data: bytes) -> bool:
         if seg_len < 2 or pos + seg_len > length:
             return False
         if marker in _JPEG_SOF_MARKERS:
-            if seg_len < 8:
+            if seg_len < 11:
                 return False
+            precision = data[pos + 2]
             height, width = struct.unpack_from(">HH", data, pos + 3)
-            if width == 0 or height == 0:
+            nf = data[pos + 7]
+            if not (2 <= precision <= 16) or width == 0 or height == 0 or nf == 0:
                 return False
+            if seg_len != 8 + 3 * nf:
+                return False
+            comp_ids: set[int] = set()
+            for idx in range(nf):
+                cid = data[pos + 8 + idx * 3]
+                hv = data[pos + 9 + idx * 3]
+                if cid in comp_ids or (hv >> 4) == 0 or (hv & 0x0F) == 0:
+                    return False
+                comp_ids.add(cid)
             has_sof = True
+            sof_component_ids = comp_ids
         if marker == 0xDA:  # SOS
+            if not has_sof or seg_len < 8:
+                return False
+            ns = data[pos + 2]
+            if not (1 <= ns <= 4) or ns > len(sof_component_ids) or seg_len != 6 + 2 * ns:
+                return False
+            seen_cs: set[int] = set()
+            for idx in range(ns):
+                cs = data[pos + 3 + idx * 2]
+                if cs not in sof_component_ids or cs in seen_cs:
+                    return False
+                seen_cs.add(cs)
             pos += seg_len
             non_marker_bytes = 0
             while True:
@@ -473,30 +500,35 @@ def _validate_webp(data: bytes) -> bool:
     pos = 12
     chunks = 0
     has_image_payload = False
-    while pos + 8 <= limit and chunks < 1024:
+    while pos < limit:
+        if chunks >= MAX_CONTAINER_CHUNKS or pos + 8 > limit:
+            return False
         fourcc = data[pos : pos + 4]
         csize = struct.unpack_from("<I", data, pos + 4)[0]
         cend = pos + 8 + csize
         if cend > limit:
             return False
         # VP8X is only an extended metadata header; require actual frame/image data.
-        if fourcc in (b"VP8 ", b"VP8L") and csize >= 10:
+        if (fourcc == b"VP8 " and csize >= 10) or (fourcc == b"VP8L" and csize >= 8):
             has_image_payload = True
         elif fourcc == b"ANMF":
-            if csize < 26:
+            if csize < 24:
                 return False
             # ANMF has a 16-byte frame header followed by nested frame sub-chunks;
-            # every ANMF frame must independently contain a valid VP8/VP8L payload.
+            # every ANMF frame must independently contain a valid VP8/VP8L payload
+            # and consume the entire frame boundary cleanly.
             sub_pos = pos + 8 + 16
             sub_chunks = 0
             frame_has_payload = False
-            while sub_pos + 8 <= cend and sub_chunks < 64:
+            while sub_pos < cend:
+                if sub_chunks >= 64 or sub_pos + 8 > cend:
+                    return False
                 sub_fourcc = data[sub_pos : sub_pos + 4]
                 sub_size = struct.unpack_from("<I", data, sub_pos + 4)[0]
                 sub_end = sub_pos + 8 + sub_size
                 if sub_end > cend:
                     return False
-                if sub_fourcc in (b"VP8 ", b"VP8L") and sub_size >= 10:
+                if (sub_fourcc == b"VP8 " and sub_size >= 10) or (sub_fourcc == b"VP8L" and sub_size >= 8):
                     frame_has_payload = True
                 sub_pos = sub_end + (sub_size & 1)
                 sub_chunks += 1
@@ -506,6 +538,62 @@ def _validate_webp(data: bytes) -> bool:
         pos = cend + (csize & 1)
         chunks += 1
     return has_image_payload
+
+
+def _validate_bmp_rle(
+    data: bytes,
+    start: int,
+    end: int,
+    width: int,
+    height: int,
+    *,
+    is_rle4: bool,
+) -> bool:
+    """Bounded command walker for Windows BMP BI_RLE8 and BI_RLE4 streams."""
+    pos = start
+    x = 0
+    y = 0
+    ops = 0
+    while pos + 2 <= end:
+        if ops >= MAX_BMP_RLE_OPS:
+            return False
+        first = data[pos]
+        second = data[pos + 1]
+        pos += 2
+        ops += 1
+        if first > 0:
+            if y >= height or x + first > width:
+                return False
+            x += first
+            continue
+        if second == 0:  # End of line (EOL)
+            if y >= height:
+                return False
+            x = 0
+            y += 1
+        elif second == 1:  # End of bitmap (EOB)
+            return all(b == 0 for b in data[pos:end])
+        elif second == 2:  # Delta (dx, dy)
+            if pos + 2 > end:
+                return False
+            dx = data[pos]
+            dy = data[pos + 1]
+            pos += 2
+            x += dx
+            y += dy
+            if y >= height or x > width:
+                return False
+        else:  # Absolute run (`second` >= 3 literal pixels, 16-bit word aligned)
+            count = second
+            if y >= height or x + count > width:
+                return False
+            byte_len = (count + 1) // 2 if is_rle4 else count
+            padded_len = byte_len + (byte_len & 1)
+            if pos + padded_len > end:
+                return False
+            x += count
+            pos += padded_len
+    return False
 
 
 def _validate_bmp(data: bytes) -> bool:
@@ -545,9 +633,9 @@ def _validate_bmp(data: bytes) -> bool:
                 return False
             return bf_off + row_stride * abs(h) <= bf_size
         if compression == 1 and bpp == 8:  # BI_RLE8
-            return bf_off + 2 <= bf_size
+            return h > 0 and _validate_bmp_rle(data, bf_off, bf_size, w, h, is_rle4=False)
         if compression == 2 and bpp == 4:  # BI_RLE4
-            return bf_off + 2 <= bf_size
+            return h > 0 and _validate_bmp_rle(data, bf_off, bf_size, w, h, is_rle4=True)
         return False
     return False
 
@@ -575,10 +663,90 @@ def validate_image_container(data: bytes, fmt: str) -> bool:
     return False
 
 
-def extract_image_meta(raw_text: str) -> dict[str, object] | None:
-    """Extract allowlisted non-sensitive image metadata from message XML."""
+def _record_img_attr(attrs: dict[str, str], key: str, value: str) -> bool:
+    """Record a normalized XML attribute; return False if an identifying attribute conflicts."""
+    lk = key.lower()
+    if lk in attrs:
+        if lk in _XML_IDENT_KEYS:
+            prev = attrs[lk].strip().lower() if lk == "md5" else attrs[lk].strip()
+            curr = value.strip().lower() if lk == "md5" else value.strip()
+            if prev != curr:
+                return False
+        return True
+    attrs[lk] = value
+    return True
+
+
+def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool]:
+    """Quote-aware linear tokenizer for malformed/truncated ``<img ...>`` tags."""
+    attrs: dict[str, str] = {}
+    search_pos = 0
+    tags_seen = 0
+    ambiguous = False
+    while search_pos < len(body) and tags_seen < 16:
+        tag_match = re.search(r"<img(?=[\s/>]|$)", body[search_pos:], re.IGNORECASE)
+        if not tag_match:
+            break
+        tags_seen += 1
+        abs_start = search_pos + tag_match.end()
+        snippet = body[abs_start : abs_start + 16384]
+        i = 0
+        n = len(snippet)
+        while i < n:
+            while i < n and snippet[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if snippet[i] == ">":
+                i += 1
+                break
+            if snippet[i] == "/":
+                if i + 1 < n and snippet[i + 1] == ">":
+                    i += 2
+                    break
+                ambiguous = True
+                break
+            name_m = _XML_ATTR_NAME_RE.match(snippet, i)
+            if not name_m:
+                ambiguous = True
+                break
+            name = name_m.group(0).lower()
+            i = name_m.end()
+            while i < n and snippet[i].isspace():
+                i += 1
+            if i >= n or snippet[i] != "=":
+                if name in _XML_IDENT_KEYS or i < n:
+                    ambiguous = True
+                break
+            i += 1
+            while i < n and snippet[i].isspace():
+                i += 1
+            if i >= n or snippet[i] not in ('"', "'"):
+                if name in _XML_IDENT_KEYS or i < n:
+                    ambiguous = True
+                break
+            quote = snippet[i]
+            i += 1
+            end_q = snippet.find(quote, i)
+            if end_q < 0:
+                if name in _XML_IDENT_KEYS:
+                    ambiguous = True
+                i = n
+                break
+            val = snippet[i:end_q]
+            i = end_q + 1
+            if not _record_img_attr(attrs, name, val):
+                return {}, True
+        if ambiguous:
+            return {}, True
+        search_pos = abs_start + max(i, 1)
+    return attrs, False
+
+
+def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | None, bool]:
+    """Extract allowlisted image metadata and report intra-tag attribute conflicts/ambiguity."""
     if not raw_text or len(raw_text) > MAX_IMAGE_XML_CHARS or "<img" not in raw_text.lower():
-        return None
+        return None, False
     body = queries.redact(raw_text)
     if not body.lstrip().startswith("<") and ":\n" in body:
         head, tail = body.split(":\n", 1)
@@ -586,32 +754,30 @@ def extract_image_meta(raw_text: str) -> dict[str, object] | None:
             body = tail
     start = body.find("<")
     if start < 0 or len(body) > MAX_IMAGE_XML_CHARS:
-        return None
+        return None, False
     upper = body.upper()
     if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
-        return None
+        return None, False
 
     attrs: dict[str, str] = {}
+    conflict = False
     try:
         doc = ET.fromstring(body[start:])
-        img = doc if doc.tag.lower() == "img" else doc.find(".//img")
-        if img is None:
-            for elem in doc.iter():
-                if elem.tag.lower() == "img":
-                    img = elem
+        imgs = [elem for elem in doc.iter() if elem.tag.lower() == "img"]
+        if imgs:
+            for img_elem in imgs:
+                for k, v in img_elem.attrib.items():
+                    if not _record_img_attr(attrs, k, v):
+                        conflict = True
+                        break
+                if conflict:
                     break
-        if img is not None:
-            attrs = {k.lower(): v for k, v in img.attrib.items()}
     except ET.ParseError:
-        img_tag = re.search(r"<img\b[^>]{0,16384}", body, re.IGNORECASE)
-        if img_tag:
-            snippet = img_tag.group(0)
-            for key in _XML_FALLBACK_KEYS:
-                match = re.search(rf'\b{key}="([^"]+)"', snippet, re.IGNORECASE)
-                if match:
-                    attrs[key] = match.group(1)
+        attrs, conflict = _parse_img_tag_attrs_fallback(body)
+    if conflict:
+        return None, True
     if not attrs:
-        return None
+        return None, False
 
     meta: dict[str, object] = {}
     md5_val = (attrs.get("md5") or "").strip().lower()
@@ -623,7 +789,13 @@ def extract_image_meta(raw_text: str) -> dict[str, object] | None:
             parsed = int(raw_num)
             if parsed > 0:
                 meta[dst] = parsed
-    return meta or None
+    return (meta or None), False
+
+
+def extract_image_meta(raw_text: str) -> dict[str, object] | None:
+    """Extract allowlisted non-sensitive image metadata from message XML."""
+    meta, _ = _extract_image_meta_with_status(raw_text)
+    return meta
 
 
 def resolve_ffmpeg() -> str | None:
@@ -797,11 +969,14 @@ def kvcomm_stat_files(kvcomm_dir: Path | None = None) -> list[Path]:
                     if not entry.name.lower().startswith("net"):
                         continue
                     net_dir = Path(entry.path)
-                    if wc._is_reparse_path(net_dir) or not net_dir.is_dir():
+                    try:
+                        if wc._is_reparse_path(net_dir) or not net_dir.is_dir():
+                            continue
+                        kv_sub = net_dir / "kvcomm"
+                        if not wc._is_reparse_path(kv_sub) and kv_sub.is_dir():
+                            _scan_kvcomm_dir(kv_sub, resolved_root, seen, candidates, budget)
+                    except OSError:
                         continue
-                    kv_sub = net_dir / "kvcomm"
-                    if not wc._is_reparse_path(kv_sub) and kv_sub.is_dir():
-                        _scan_kvcomm_dir(kv_sub, resolved_root, seen, candidates, budget)
         except OSError:
             continue
         if kvcomm_dir is None and budget[0] > 0 and len(candidates) < MAX_KVCOMM_STAT_FILES:
@@ -1597,13 +1772,13 @@ def _assert_safe_image_out_dir(protected_roots: list[Path], out_dir: Path) -> No
 
 
 def _month_candidates(send_time: int) -> list[str]:
-    """Return local YYYY-MM folders covering ±3 days around ``send_time``."""
+    """Return local YYYY-MM folders covering ±8 days around ``send_time``."""
     try:
         dt = datetime.fromtimestamp(send_time, timezone.utc).astimezone()
     except (OSError, OverflowError, ValueError):
         return []
     months: list[str] = []
-    for delta in (0, -3, 3):
+    for delta in (0, -8, 8):
         tag = (dt + timedelta(days=delta)).strftime("%Y-%m")
         if tag not in months:
             months.append(tag)
@@ -1722,14 +1897,15 @@ def _collect_conversation_images(
                 if len(heap) == limit and (row["create_time"] or 0) < heap[0][0]:
                     break
                 text, primary_status = queries.decode_content(row["message_content"])
-                primary_meta = extract_image_meta(text)
+                primary_meta, primary_conflict = _extract_image_meta_with_status(text)
                 fallback_text = ""
                 fallback_status = "empty"
                 fallback_meta: dict[str, object] | None = None
+                fallback_conflict = False
                 if row["compress_content"]:
                     fallback_text, fallback_status = queries.decode_content(row["compress_content"])
                     if fallback_text:
-                        fallback_meta = extract_image_meta(fallback_text)
+                        fallback_meta, fallback_conflict = _extract_image_meta_with_status(fallback_text)
 
                 primary_unresolved = "unresolved" in primary_status
                 fallback_unresolved = "unresolved" in fallback_status
@@ -1745,8 +1921,10 @@ def _collect_conversation_images(
                 else:
                     parse_status = primary_status
 
-                meta_conflict = False
-                if primary_meta and fallback_meta:
+                meta_conflict = primary_conflict or fallback_conflict
+                if meta_conflict:
+                    image_meta: dict[str, object] | None = None
+                elif primary_meta and fallback_meta:
                     merged: dict[str, object] = dict(primary_meta)
                     for k, v in fallback_meta.items():
                         if k in merged and merged[k] != v:
@@ -1755,7 +1933,7 @@ def _collect_conversation_images(
                                 break
                         else:
                             merged[k] = v
-                    image_meta: dict[str, object] | None = None if meta_conflict else merged
+                    image_meta = None if meta_conflict else merged
                 else:
                     image_meta = primary_meta or fallback_meta
 
@@ -1765,12 +1943,11 @@ def _collect_conversation_images(
                 )
                 meta_unresolved = bool(
                     meta_conflict
+                    or ((primary_unresolved or fallback_unresolved) and not (image_meta and image_meta.get("md5")))
                     or (
                         not has_ident
                         and (
-                            primary_unresolved
-                            or fallback_unresolved
-                            or bool(image_meta)
+                            bool(image_meta)
                             or ("<img" in text.lower())
                             or ("<img" in fallback_text.lower())
                         )
@@ -1813,6 +1990,16 @@ def _collect_conversation_images(
     return status, chat_hash, resolved_cid, resolved_name, records
 
 
+def _ym_sort_key(name: str, target_ym_index: int | None) -> tuple[int, int, str]:
+    if target_ym_index is not None:
+        m = re.fullmatch(r"(\d{4})-(\d{2})", name)
+        if m:
+            ym_idx = int(m.group(1)) * 12 + int(m.group(2))
+            return (0, abs(ym_idx - target_ym_index), name)
+        return (1, 0, name)
+    return (0, 0, name)
+
+
 def _gather_dat_files(
     chat_attach_dir: Path,
     months: list[str],
@@ -1821,6 +2008,7 @@ def _gather_dat_files(
     budget_left: list[int] | None = None,
     truncated_flag: list[bool] | None = None,
     exclude_months: set[str] | None = None,
+    target_send_time: int | None = None,
 ) -> list[Path]:
     """Streaming, budget-bounded enumeration of usable ``.dat`` files via ``os.scandir``."""
     if not _is_safe_local_dir(chat_attach_dir):
@@ -1832,6 +2020,13 @@ def _gather_dat_files(
     ym_dirs: list[Path] = []
 
     if all_months:
+        target_ym_index: int | None = None
+        if target_send_time is not None:
+            try:
+                dt = datetime.fromtimestamp(target_send_time, timezone.utc).astimezone()
+                target_ym_index = dt.year * 12 + dt.month
+            except (OSError, OverflowError, ValueError):
+                target_ym_index = None
         try:
             with os.scandir(chat_attach_dir) as it:
                 for entry in it:
@@ -1846,7 +2041,7 @@ def _gather_dat_files(
                         ym_dirs.append(d)
         except OSError:
             return []
-        ym_dirs.sort(key=lambda p: p.name)
+        ym_dirs.sort(key=lambda p: _ym_sort_key(p.name, target_ym_index))
     else:
         ym_dirs = [chat_attach_dir / ym for ym in months]
 
@@ -1915,6 +2110,7 @@ def _locate_and_decrypt_message(
                 budget_left=scan_budget,
                 truncated_flag=scan_truncated,
                 exclude_months=set(initial_months),
+                target_send_time=send_time,
             )
         return other_months_cache
 
@@ -1932,6 +2128,8 @@ def _locate_and_decrypt_message(
             return {hd_len} if hd_len is not None else set()
         if kind == "big":
             return {v for v in (hd_len, mid_len, hevc_mid_len) if v is not None}
+        if kind == "compressed":
+            return set()
         if orig_format == "wxgf":
             return {v for v in (hevc_mid_len, mid_len) if v is not None}
         if orig_format is not None:
@@ -2247,7 +2445,36 @@ def _locate_and_decrypt_message(
     matched_ev, _ = _inspect_candidate(matched_file)
     if matched_ev is None:
         raise RuntimeError(f"已选中的图片文件 {matched_file.name} 无法重新校验，已拒绝输出")
+    matched_md5, _, matched_size, _, _ = matched_ev
     matched_resolved = Path(matched_ev[4])
+
+    def _has_distinct_variant_evidence(sib_name: str, sib_kind: str, sib_fmt: str, sib_size: int) -> bool:
+        if sib_kind in ("hd", "big"):
+            return (
+                hd_len is not None
+                and sib_size == hd_len
+                and hd_len != matched_size
+                and (mid_len is None or hd_len != mid_len)
+            )
+        if sib_kind == "mid":
+            if target_md5:
+                return (
+                    sib_fmt == "wxgf"
+                    and hevc_mid_len is not None
+                    and sib_size == hevc_mid_len
+                    and hevc_mid_len != matched_size
+                    and (mid_len is None or hevc_mid_len != mid_len)
+                )
+            exp = _expected_sizes(sib_name, sib_fmt)
+            return bool(exp and sib_size in exp and sib_size != matched_size)
+        if sib_kind == "thumb":
+            return (
+                thumb_len is not None
+                and sib_size == thumb_len
+                and thumb_len != matched_size
+                and (mid_len is None or thumb_len != mid_len)
+            )
+        return False
 
     eligible_siblings: list[Path] = []
     for sib in raw_siblings:
@@ -2258,50 +2485,33 @@ def _locate_and_decrypt_message(
         if Path(sib_res_str) == matched_resolved:
             eligible_siblings.append(sib)
             continue
-        sib_kind = _dat_variant_kind(sib.name)
-        sib_exp = _expected_sizes(sib.name, sib_fmt)
-        if sib_exp and sib_size not in sib_exp and not (target_md5 and sib_md5 == target_md5):
-            continue
-        if match_method == "exact_md5":
-            if target_md5 and sib_md5 != target_md5:
-                # Only promote a different-digest sibling over an exact_md5 match when
-                # independent variant metadata supports that distinct representation.
-                if sib_kind == "hd":
-                    if not (hd_len is not None and hd_len != mid_len and sib_size == hd_len):
-                        continue
-                elif sib_kind == "big":
-                    if not (hd_len is not None and hd_len != mid_len and sib_size == hd_len):
-                        continue
-                elif sib_kind == "mid":
-                    ok_hevc = (
-                        sib_fmt == "wxgf"
-                        and hevc_mid_len is not None
-                        and hevc_mid_len != mid_len
-                        and sib_size == hevc_mid_len
-                    )
-                    if not ok_hevc:
-                        continue
-                elif sib_kind == "thumb":
-                    if thumb_len is not None and sib_size != thumb_len:
-                        continue
-                else:
-                    continue
+        sib_is_exact_md5 = bool(target_md5 and sib_md5 == target_md5)
+        if sib_is_exact_md5:
             eligible_siblings.append(sib)
             continue
-        if target_md5 and sib_kind != "thumb":
-            if sib_md5 == target_md5:
-                eligible_siblings.append(sib)
+        sib_kind = _dat_variant_kind(sib.name)
+        sib_exp = _expected_sizes(sib.name, sib_fmt)
+        if match_method == "exact_md5":
+            # Different-digest sibling over an exact_md5 match requires explicit,
+            # distinct variant metadata compared against both actual matched_size and mid_len.
+            if not _has_distinct_variant_evidence(sib.name, sib_kind, sib_fmt, sib_size):
                 continue
-            ok_hd = sib_kind == "hd" and hd_len is not None and hd_len != mid_len and sib_size == hd_len
-            ok_hevc = (
-                sib_kind == "mid"
-                and sib_fmt == "wxgf"
-                and hevc_mid_len is not None
-                and hevc_mid_len != mid_len
-                and sib_size == hevc_mid_len
-            )
-            if not (ok_hd or ok_hevc):
+            eligible_siblings.append(sib)
+            continue
+        if match_method == "exact_size":
+            # Size-only promotion requires both independent matching variant metadata
+            # and bounded temporal proximity (<= 7d).
+            if _safe_diff(sib) > EXACT_SIZE_MAX_SKEW_SECONDS:
                 continue
+            if not sib_exp or sib_size not in sib_exp:
+                continue
+            if sib_md5 != matched_md5 and not _has_distinct_variant_evidence(sib.name, sib_kind, sib_fmt, sib_size):
+                continue
+            eligible_siblings.append(sib)
+            continue
+        # Tier 4 (timestamp_proximity_*): no metadata exists; require same temporal window
+        if _safe_diff(sib) > TIMESTAMP_FALLBACK_WINDOW_SECONDS:
+            continue
         eligible_siblings.append(sib)
 
     if not eligible_siblings:
@@ -2375,9 +2585,9 @@ def _locate_and_decrypt_message(
     is_direct_md5 = bool(target_md5 and dec["orig_md5"] == target_md5)
     if current_resolved_str == matched_ev[4] and match_method == "exact_md5" and target_md5 and not is_direct_md5:
         raise RuntimeError(f"图片文件 {chosen.name} 复验 MD5 不一致，已拒绝输出")
-    if not is_direct_md5:
+    if not is_direct_md5 and match_method in ("exact_md5", "exact_size"):
         final_exp = _expected_sizes(chosen.name, str(dec["orig_format"]))
-        if final_exp and int(dec["orig_size"]) not in final_exp:
+        if not final_exp or int(dec["orig_size"]) not in final_exp:
             raise RuntimeError(f"图片文件 {chosen.name} 复验尺寸与消息元数据不一致，已拒绝输出")
 
     reported_method = match_method
@@ -2637,6 +2847,13 @@ def dispatch(args) -> int:
 
     out_dir = Path(out_dir_arg)
     protected_roots: list[Path] = [directory]
+    snap_db_dir = directory / "db"
+    if snap_db_dir.exists():
+        protected_roots.append(snap_db_dir)
+        try:
+            protected_roots.append(snap_db_dir.resolve())
+        except OSError:
+            pass
     for root in (protected_manifest_account, inferred_account, explicit_account):
         if root is not None:
             protected_roots.append(root)

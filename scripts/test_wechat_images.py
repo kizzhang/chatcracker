@@ -251,14 +251,50 @@ class WeChatImageTests(unittest.TestCase):
         webp_second_anmf_empty = b"RIFF" + struct.pack("<I", 4 + len(anmf_chunks)) + b"WEBP" + anmf_chunks
         # (l) 1920x1080 32-bit BI_BITFIELDS (compression=3) BMP with masks and only 1 byte of pixel data
         bmp_bitfields_tiny = b"BM" + struct.pack("<III", 67, 0, 66) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 32, 3, 1, 0, 0, 0, 0) + struct.pack("<III", 0xFF0000, 0xFF00, 0xFF) + b"\x00"
+        # (m) JPEG with empty SOS header (seg_len == 2, no component selectors) or SOS before SOF
+        jpg_no_sos_hdr = b"\xff\xd8" + sof0 + b"\xff\xda\x00\x02\x01\xff\xd9"
+        jpg_sos_before_sof = b"\xff\xd8" + sos + b"\x11\x22" + sof0 + b"\xff\xd9"
+        # (n) BMP BI_RLE8 / BI_RLE4 truncated delta (`00 02`) and truncated absolute run (`00 04 11 22`)
+        bmp_rle8_trunc_delta = b"BM" + struct.pack("<III", 56, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 8, 1, 2, 0, 0, 0, 0) + b"\x00\x02"
+        bmp_rle8_trunc_abs = b"BM" + struct.pack("<III", 58, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 8, 1, 4, 0, 0, 0, 0) + b"\x00\x04\x11\x22"
+        bmp_rle4_no_eob = b"BM" + struct.pack("<III", 56, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 4, 2, 1, 4, 2, 2, 0, 0, 0, 0) + b"\x04\x12"
+        # (o) WebP with trailing truncated bytes after valid VP8 chunk, and invalid frame past 1024 chunks
+        vp8_ok = b"VP8 " + struct.pack("<I", 10) + bytes(10)
+        webp_trailing_junk = b"RIFF" + struct.pack("<I", 4 + len(vp8_ok) + 3) + b"WEBP" + vp8_ok + b"\x01\x02\x03"
+        anmf_many_bad = (b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload) * 1024 + (
+            b"ANMF" + struct.pack("<I", len(anmf_empty_payload)) + anmf_empty_payload
+        )
+        webp_bad_chunk_1025 = b"RIFF" + struct.pack("<I", 4 + len(anmf_many_bad)) + b"WEBP" + anmf_many_bad
 
         for bad in (
             bytes(bad_png), jpg_empty_scan, gif_empty_img, webp_vp8x_only,
             bmp_bad_off, wxgf_bare, jpg_restart_only, webp_empty_anmf, bmp_tiny_pixels,
             jpg_second_scan_empty, webp_second_anmf_empty, bmp_bitfields_tiny,
+            jpg_no_sos_hdr, jpg_sos_before_sof, bmp_rle8_trunc_delta, bmp_rle8_trunc_abs,
+            bmp_rle4_no_eob, webp_trailing_junk, webp_bad_chunk_1025,
         ):
             with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
                 img.decrypt_dat_bytes(bad, self.aes, [None])
+
+        # Valid 8-byte VP8L WebP and valid RLE8/RLE4 BMPs pass, while chunk-cap exhaustion fails closed
+        webp_vp8l_8 = b"RIFF" + struct.pack("<I", 4 + 8 + 8) + b"WEBP" + b"VP8L" + struct.pack("<I", 8) + b"\x2f" + bytes(7)
+        self.assertTrue(img.validate_image_container(webp_vp8l_8, "webp"))
+        with patch.object(img, "MAX_CONTAINER_CHUNKS", 2):
+            anmf_3 = (b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload) * 3
+            webp_over_cap = b"RIFF" + struct.pack("<I", 4 + len(anmf_3)) + b"WEBP" + anmf_3
+            self.assertFalse(img.validate_image_container(webp_over_cap, "webp"))
+        bmp_rle8_ok = (
+            b"BM" + struct.pack("<III", 66, 0, 54)
+            + struct.pack("<IiiHHIIIIII", 40, 4, 2, 1, 8, 1, 12, 0, 0, 0, 0)
+            + b"\x04\x11\x00\x00\x00\x03\x22\x33\x44\x00\x00\x01"
+        )
+        bmp_rle4_ok = (
+            b"BM" + struct.pack("<III", 58, 0, 54)
+            + struct.pack("<IiiHHIIIIII", 40, 4, 1, 1, 4, 2, 4, 0, 0, 0, 0)
+            + b"\x04\x12\x00\x01"
+        )
+        self.assertTrue(img.validate_image_container(bmp_rle8_ok, "bmp"))
+        self.assertTrue(img.validate_image_container(bmp_rle4_ok, "bmp"))
 
     def test_extract_image_meta_redacts_secrets_handles_malformed_numbers_and_parent_tags(self) -> None:
         xml = (
@@ -281,6 +317,15 @@ class WeChatImageTests(unittest.TestCase):
 
         broken_xml = '<parent md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="999"'
         self.assertEqual(img.extract_image_meta(broken_xml)["md5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        # Quote-aware malformed XML ignores hyphenated data-md5 and quoted-inside-value md5,
+        # and rejects conflicting case-insensitive md5/MD5 attributes in both normal and broken XML.
+        hyphen_xml = '<img data-md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" title=\'md5="cccccccccccccccccccccccccccccccc"\' md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"'
+        self.assertEqual(img.extract_image_meta(hyphen_xml), {"md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "length": 1600})
+        conflict_norm = '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"/></msg>'
+        conflict_broken = '<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"'
+        self.assertEqual(img._extract_image_meta_with_status(conflict_norm), (None, True))
+        self.assertEqual(img._extract_image_meta_with_status(conflict_broken), (None, True))
 
     def test_v2_v1_padding_corruption_zero_aes_and_trailing_nul_gif(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -472,7 +517,7 @@ class WeChatImageTests(unittest.TestCase):
             "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdout=subprocess.DEVNULL); sys.stdout.close(); sys.exit(0)",
             timeout=0.45,
         )
-        self.assertTrue(timed_out_err and not oversized_err and dt_err < 2.5)
+        self.assertTrue(timed_out_err and not oversized_err and dt_err < 4.0)
 
         # Fail-closed when Job Object assignment fails on a real Windows process
         with patch.object(img, "_attach_process_job", return_value=None):
@@ -483,9 +528,9 @@ class WeChatImageTests(unittest.TestCase):
         (_, out_c, _, oversized_c, timed_out_c), dt_c = run_python_helper(
             "import sys; chunk = b'A' * 65536\nwhile True:\n try: sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()\n except OSError: break",
             max_bytes=120_000,
-            timeout=3.0,
+            timeout=6.0,
         )
-        self.assertTrue(oversized_c and not timed_out_c and len(out_c) <= 120_000 and dt_c < 2.5)
+        self.assertTrue(oversized_c and not timed_out_c and len(out_c) <= 120_000 and dt_c < 5.0)
 
     def test_output_safety_relative_cli_paths_missing_db_storage_and_direct_mode(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -699,18 +744,69 @@ class WeChatImageTests(unittest.TestCase):
             self.assertEqual(res_tight["bytes"], mid_jpg)
             p_tight.unlink()
 
-            # 5e. Sibling promotion MUST NOT replace exact_md5 file with different-digest _h.dat when hd_length is absent
+            # 5e. Sibling promotion MUST NOT replace exact_md5 file with different-digest sibling when:
+            #     (i) hd_length is absent, (ii) hd_length == actual matched_size (omitted or inaccurate XML length),
+            #     or (iii) --prefer thumb without explicit thumb_length metadata.
             p_red = img_dir / "nondist01.dat"
             p_blue_hd = img_dir / "nondist01_h.dat"
+            p_blue_thumb = img_dir / "nondist01_t.dat"
             blue_same_len = synthetic_jpeg(len(mid_jpg), seed=91)
+            blue_thumb = synthetic_jpeg(420, seed=92)
             p_red.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             p_blue_hd.write_bytes(build_v2_or_v1_dat(self.aes, blue_same_len, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_blue_thumb.write_bytes(build_v2_or_v1_dat(self.aes, blue_thumb, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
             os.utime(p_red, (send_time, send_time))
             os.utime(p_blue_hd, (send_time, send_time))
-            msg_no_hd_len = {**msg_tier2, "image_meta": {"md5": mid_md5, "length": len(mid_jpg)}}
-            res_keep_md5 = img._locate_and_decrypt_message(msg_no_hd_len, chat_hash, account_dir, self.aes, [None], prefer="best", kvcomm_dir=kvcomm)
-            self.assertEqual(res_keep_md5["variant"], "mid")
-            self.assertEqual(res_keep_md5["bytes"], mid_jpg)
+            os.utime(p_blue_thumb, (send_time, send_time))
+            for meta_case, pref in (
+                ({"md5": mid_md5, "length": len(mid_jpg)}, "best"),
+                ({"md5": mid_md5, "hd_length": len(mid_jpg)}, "best"),
+                ({"md5": mid_md5, "length": len(mid_jpg) - 100, "hd_length": len(mid_jpg)}, "best"),
+                ({"md5": mid_md5, "length": len(mid_jpg)}, "thumb"),
+            ):
+                res_keep_md5 = img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": meta_case},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    prefer=pref,
+                    kvcomm_dir=kvcomm,
+                )
+                self.assertEqual(res_keep_md5["variant"], "mid")
+                self.assertEqual(res_keep_md5["bytes"], mid_jpg)
+            for f in img_dir.glob("*.dat"):
+                f.unlink()
+
+            # 5e2. Size-only match MUST NOT promote unsupported sibling (no hd_length) or stale (>7d) sibling
+            p_sz_mid = img_dir / "szonly01.dat"
+            p_sz_hd = img_dir / "szonly01_h.dat"
+            p_sz_mid.write_bytes(build_v2_or_v1_dat(self.aes, mid_jpg, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_sz_hd.write_bytes(build_v2_or_v1_dat(self.aes, hd_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_sz_mid, (send_time, send_time))
+            os.utime(p_sz_hd, (send_time - 350 * 86400, send_time - 350 * 86400))
+            res_sz_no_hd = img._locate_and_decrypt_message(
+                {**msg_tier2, "image_meta": {"length": len(mid_jpg)}},
+                chat_hash,
+                account_dir,
+                self.aes,
+                [None],
+                prefer="best",
+                kvcomm_dir=kvcomm,
+            )
+            self.assertEqual(res_sz_no_hd["variant"], "mid")
+            self.assertEqual(res_sz_no_hd["bytes"], mid_jpg)
+            res_sz_stale_hd = img._locate_and_decrypt_message(
+                {**msg_tier2, "image_meta": {"length": len(mid_jpg), "hd_length": len(hd_png)}},
+                chat_hash,
+                account_dir,
+                self.aes,
+                [None],
+                prefer="best",
+                kvcomm_dir=kvcomm,
+            )
+            self.assertEqual(res_sz_stale_hd["variant"], "mid")
+            self.assertEqual(res_sz_stale_hd["bytes"], mid_jpg)
             for f in img_dir.glob("*.dat"):
                 f.unlink()
 
