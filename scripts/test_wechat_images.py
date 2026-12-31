@@ -258,9 +258,24 @@ class WeChatImageTests(unittest.TestCase):
         bmp_rle8_trunc_delta = b"BM" + struct.pack("<III", 56, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 8, 1, 2, 0, 0, 0, 0) + b"\x00\x02"
         bmp_rle8_trunc_abs = b"BM" + struct.pack("<III", 58, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 1920, 1080, 1, 8, 1, 4, 0, 0, 0, 0) + b"\x00\x04\x11\x22"
         bmp_rle4_no_eob = b"BM" + struct.pack("<III", 56, 0, 54) + struct.pack("<IiiHHIIIIII", 40, 4, 2, 1, 4, 2, 2, 0, 0, 0, 0) + b"\x04\x12"
-        # (o) WebP with trailing truncated bytes after valid VP8 chunk, and invalid frame past 1024 chunks
+        # (o) WebP boundary violations: trailing bytes beyond RIFF, RIFF declaring +1 byte,
+        #     odd chunk missing pad byte, nested ANMF subchunk pad crossing boundary, and bad frame #1025
         vp8_ok = b"VP8 " + struct.pack("<I", 10) + bytes(10)
         webp_trailing_junk = b"RIFF" + struct.pack("<I", 4 + len(vp8_ok) + 3) + b"WEBP" + vp8_ok + b"\x01\x02\x03"
+        webp_extra_past_riff = b"RIFF" + struct.pack("<I", 4 + len(vp8_ok)) + b"WEBP" + vp8_ok + b"\xaa\xbb"
+        webp_riff_plus_one = b"RIFF" + struct.pack("<I", 4 + len(vp8_ok) + 1) + b"WEBP" + vp8_ok
+        vp8l_odd_unpadded = b"VP8L" + struct.pack("<I", 9) + b"\x2f" + bytes(8)
+        webp_odd_missing_pad = b"RIFF" + struct.pack("<I", 4 + len(vp8l_odd_unpadded)) + b"WEBP" + vp8l_odd_unpadded
+        anmf_odd_unpadded_payload = bytes(16) + vp8l_odd_unpadded
+        webp_anmf_pad_overflow = (
+            b"RIFF"
+            + struct.pack("<I", 4 + 8 + len(anmf_odd_unpadded_payload) + 1)
+            + b"WEBP"
+            + b"ANMF"
+            + struct.pack("<I", len(anmf_odd_unpadded_payload))
+            + anmf_odd_unpadded_payload
+            + b"\x00"
+        )
         anmf_many_bad = (b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload) * 1024 + (
             b"ANMF" + struct.pack("<I", len(anmf_empty_payload)) + anmf_empty_payload
         )
@@ -271,14 +286,17 @@ class WeChatImageTests(unittest.TestCase):
             bmp_bad_off, wxgf_bare, jpg_restart_only, webp_empty_anmf, bmp_tiny_pixels,
             jpg_second_scan_empty, webp_second_anmf_empty, bmp_bitfields_tiny,
             jpg_no_sos_hdr, jpg_sos_before_sof, bmp_rle8_trunc_delta, bmp_rle8_trunc_abs,
-            bmp_rle4_no_eob, webp_trailing_junk, webp_bad_chunk_1025,
+            bmp_rle4_no_eob, webp_trailing_junk, webp_extra_past_riff, webp_riff_plus_one,
+            webp_odd_missing_pad, webp_anmf_pad_overflow, webp_bad_chunk_1025,
         ):
             with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
                 img.decrypt_dat_bytes(bad, self.aes, [None])
 
-        # Valid 8-byte VP8L WebP and valid RLE8/RLE4 BMPs pass, while chunk-cap exhaustion fails closed
+        # Valid 8-byte & properly padded odd 9-byte VP8L WebP + valid RLE8/RLE4 BMPs pass
         webp_vp8l_8 = b"RIFF" + struct.pack("<I", 4 + 8 + 8) + b"WEBP" + b"VP8L" + struct.pack("<I", 8) + b"\x2f" + bytes(7)
+        webp_vp8l_9_padded = b"RIFF" + struct.pack("<I", 4 + 8 + 10) + b"WEBP" + vp8l_odd_unpadded + b"\x00"
         self.assertTrue(img.validate_image_container(webp_vp8l_8, "webp"))
+        self.assertTrue(img.validate_image_container(webp_vp8l_9_padded, "webp"))
         with patch.object(img, "MAX_CONTAINER_CHUNKS", 2):
             anmf_3 = (b"ANMF" + struct.pack("<I", len(anmf_good_payload)) + anmf_good_payload) * 3
             webp_over_cap = b"RIFF" + struct.pack("<I", 4 + len(anmf_3)) + b"WEBP" + anmf_3
@@ -318,14 +336,25 @@ class WeChatImageTests(unittest.TestCase):
         broken_xml = '<parent md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><img md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="999"'
         self.assertEqual(img.extract_image_meta(broken_xml)["md5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
-        # Quote-aware malformed XML ignores hyphenated data-md5 and quoted-inside-value md5,
-        # and rejects conflicting case-insensitive md5/MD5 attributes in both normal and broken XML.
+        # Quote-aware malformed XML ignores hyphenated data-md5, quoted-inside-value md5,
+        # XML comments, CDATA, and parent attributes; fails closed on conflicts or scan limits.
         hyphen_xml = '<img data-md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" title=\'md5="cccccccccccccccccccccccccccccccc"\' md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"'
         self.assertEqual(img.extract_image_meta(hyphen_xml), {"md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "length": 1600})
         conflict_norm = '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"/></msg>'
         conflict_broken = '<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="1600"'
         self.assertEqual(img._extract_image_meta_with_status(conflict_norm), (None, True))
         self.assertEqual(img._extract_image_meta_with_status(conflict_broken), (None, True))
+
+        comment_fake = '<msg><!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"/>'
+        self.assertEqual(img._extract_image_meta_with_status(comment_fake), ({"length": 1600}, False))
+        comment_unclosed_img = '<msg><!-- <img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/> --><img length="1600"'
+        self.assertEqual(img._extract_image_meta_with_status(comment_unclosed_img), (None, True))
+        parent_attr_fake = '<parent title=\'<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>\'><img length="1600"/>'
+        self.assertEqual(img._extract_image_meta_with_status(parent_attr_fake), ({"length": 1600}, False))
+        oversize_tag = '<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filler="' + ("x" * 16400) + '" MD5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"'
+        self.assertEqual(img._extract_image_meta_with_status(oversize_tag), (None, True))
+        too_many_imgs = "<msg>" + ('<img length="100"/>' * 16) + '<img length="200"/>'
+        self.assertEqual(img._extract_image_meta_with_status(too_many_imgs), (None, True))
 
     def test_v2_v1_padding_corruption_zero_aes_and_trailing_nul_gif(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -807,8 +836,57 @@ class WeChatImageTests(unittest.TestCase):
             )
             self.assertEqual(res_sz_stale_hd["variant"], "mid")
             self.assertEqual(res_sz_stale_hd["bytes"], mid_jpg)
+
+            # 5e3. meta_unresolved=True blocks weak exact_size fallback
+            with self.assertRaisesRegex(RuntimeError, "未完整解析"):
+                img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": {"length": len(mid_jpg)}, "meta_unresolved": True},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    prefer="best",
+                    kvcomm_dir=kvcomm,
+                )
             for f in img_dir.glob("*.dat"):
                 f.unlink()
+
+            # 5e4. Exact-MD5 thumbnail beats closer wrong-MD5 same-size thumbnail (with or without length)
+            red_thumb_png = synthetic_png(1600, seed=71)
+            blue_thumb_png = synthetic_png(1600, seed=72)
+            blue_md5 = hashlib.md5(blue_thumb_png).hexdigest()
+            p_red_t = img_dir / "a_t.dat"
+            p_blue_t = img_dir / "b_t.dat"
+            p_red_t.write_bytes(build_v2_or_v1_dat(self.aes, red_thumb_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            p_blue_t.write_bytes(build_v2_or_v1_dat(self.aes, blue_thumb_png, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_red_t, (send_time, send_time))
+            os.utime(p_blue_t, (send_time + 1, send_time + 1))
+            for t_meta in (
+                {"md5": blue_md5, "thumb_length": len(blue_thumb_png)},
+                {"md5": blue_md5, "length": 8000, "thumb_length": len(blue_thumb_png)},
+            ):
+                res_t_md5 = img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": t_meta},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    kvcomm_dir=kvcomm,
+                )
+                self.assertEqual(res_t_md5["match_method"], "exact_md5")
+                self.assertEqual(res_t_md5["bytes"], blue_thumb_png)
+            # Without mid_len, a different-digest thumbnail alone is rejected rather than assumed distinct
+            p_blue_t.unlink()
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                img._locate_and_decrypt_message(
+                    {**msg_tier2, "image_meta": {"md5": blue_md5, "thumb_length": len(red_thumb_png)}},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    kvcomm_dir=kvcomm,
+                )
+            p_red_t.unlink()
 
             # 5f. Standalone HD size match from another year (347d earlier) must be rejected
             old_hd = old_dir / "oldyear_h.dat"

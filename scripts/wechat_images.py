@@ -494,9 +494,9 @@ def _validate_webp(data: bytes) -> bool:
     if len(data) < 20 or not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
         return False
     riff_size = struct.unpack_from("<I", data, 4)[0]
-    if riff_size < 12 or 8 + riff_size > len(data) + 1:
+    if riff_size < 12 or 8 + riff_size != len(data):
         return False
-    limit = min(len(data), 8 + riff_size)
+    limit = len(data)
     pos = 12
     chunks = 0
     has_image_payload = False
@@ -506,7 +506,8 @@ def _validate_webp(data: bytes) -> bool:
         fourcc = data[pos : pos + 4]
         csize = struct.unpack_from("<I", data, pos + 4)[0]
         cend = pos + 8 + csize
-        if cend > limit:
+        padded_end = cend + (csize & 1)
+        if padded_end > limit:
             return False
         # VP8X is only an extended metadata header; require actual frame/image data.
         if (fourcc == b"VP8 " and csize >= 10) or (fourcc == b"VP8L" and csize >= 8):
@@ -526,18 +527,19 @@ def _validate_webp(data: bytes) -> bool:
                 sub_fourcc = data[sub_pos : sub_pos + 4]
                 sub_size = struct.unpack_from("<I", data, sub_pos + 4)[0]
                 sub_end = sub_pos + 8 + sub_size
-                if sub_end > cend:
+                sub_padded_end = sub_end + (sub_size & 1)
+                if sub_padded_end > cend:
                     return False
                 if (sub_fourcc == b"VP8 " and sub_size >= 10) or (sub_fourcc == b"VP8L" and sub_size >= 8):
                     frame_has_payload = True
-                sub_pos = sub_end + (sub_size & 1)
+                sub_pos = sub_padded_end
                 sub_chunks += 1
-            if not frame_has_payload:
+            if sub_pos != cend or not frame_has_payload:
                 return False
             has_image_payload = True
-        pos = cend + (csize & 1)
+        pos = padded_end
         chunks += 1
-    return has_image_payload
+    return pos == limit and has_image_payload
 
 
 def _validate_bmp_rle(
@@ -678,68 +680,121 @@ def _record_img_attr(attrs: dict[str, str], key: str, value: str) -> bool:
 
 
 def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool]:
-    """Quote-aware linear tokenizer for malformed/truncated ``<img ...>`` tags."""
+    """Context- and quote-aware linear XML scanner for malformed ``<img ...>`` tags.
+
+    Tracks comments, CDATA sections, processing instructions, closing tags, and
+    surrounding tag attributes so fake ``<img ...>`` substrings inside comments,
+    CDATA, or quoted parent attributes are never mistaken for real markup. Fails
+    closed (``({}, True)``) on ambiguous syntax, truncated quotes/contexts,
+    conflicting identifying attributes, or exhausted scan limits.
+    """
     attrs: dict[str, str] = {}
-    search_pos = 0
+    i = 0
+    n = len(body)
     tags_seen = 0
-    ambiguous = False
-    while search_pos < len(body) and tags_seen < 16:
-        tag_match = re.search(r"<img(?=[\s/>]|$)", body[search_pos:], re.IGNORECASE)
-        if not tag_match:
+
+    while i < n:
+        lt = body.find("<", i)
+        if lt < 0:
             break
-        tags_seen += 1
-        abs_start = search_pos + tag_match.end()
-        snippet = body[abs_start : abs_start + 16384]
-        i = 0
-        n = len(snippet)
+        i = lt
+        if body.startswith("<!--", i):
+            end_c = body.find("-->", i + 4)
+            if end_c < 0:
+                return {}, True
+            i = end_c + 3
+            continue
+        if body.startswith("<![CDATA[", i):
+            end_cd = body.find("]]>", i + 9)
+            if end_cd < 0:
+                return {}, True
+            i = end_cd + 3
+            continue
+        if body.startswith("<?", i):
+            end_pi = body.find("?>", i + 2)
+            if end_pi < 0:
+                return {}, True
+            i = end_pi + 2
+            continue
+        if body.startswith("</", i):
+            close_m = _XML_ATTR_NAME_RE.match(body, i + 2)
+            if not close_m:
+                return {}, True
+            j = close_m.end()
+            while j < n and body[j].isspace():
+                j += 1
+            if j >= n or body[j] != ">":
+                return {}, True
+            i = j + 1
+            continue
+        if body.startswith("<!", i):
+            return {}, True
+
+        name_m = _XML_ATTR_NAME_RE.match(body, i + 1)
+        if not name_m:
+            return {}, True
+        tag_name = name_m.group(0).lower()
+        i = name_m.end()
+        if i < n and not (body[i].isspace() or body[i] in (">", "/")):
+            return {}, True
+
+        is_img = tag_name == "img"
+        if is_img:
+            tags_seen += 1
+            if tags_seen > 16:
+                return {}, True
+
+        tag_start = i
+        tag_closed = False
         while i < n:
-            while i < n and snippet[i].isspace():
+            if i - tag_start > 16384:
+                return {}, True
+            while i < n and body[i].isspace():
                 i += 1
             if i >= n:
                 break
-            if snippet[i] == ">":
+            if body[i] == ">":
                 i += 1
+                tag_closed = True
                 break
-            if snippet[i] == "/":
-                if i + 1 < n and snippet[i + 1] == ">":
+            if body[i] == "/":
+                if i + 1 < n and body[i + 1] == ">":
                     i += 2
+                    tag_closed = True
                     break
-                ambiguous = True
-                break
-            name_m = _XML_ATTR_NAME_RE.match(snippet, i)
-            if not name_m:
-                ambiguous = True
-                break
-            name = name_m.group(0).lower()
-            i = name_m.end()
-            while i < n and snippet[i].isspace():
-                i += 1
-            if i >= n or snippet[i] != "=":
-                if name in _XML_IDENT_KEYS or i < n:
-                    ambiguous = True
-                break
-            i += 1
-            while i < n and snippet[i].isspace():
-                i += 1
-            if i >= n or snippet[i] not in ('"', "'"):
-                if name in _XML_IDENT_KEYS or i < n:
-                    ambiguous = True
-                break
-            quote = snippet[i]
-            i += 1
-            end_q = snippet.find(quote, i)
-            if end_q < 0:
-                if name in _XML_IDENT_KEYS:
-                    ambiguous = True
-                i = n
-                break
-            val = snippet[i:end_q]
-            i = end_q + 1
-            if not _record_img_attr(attrs, name, val):
                 return {}, True
-        if ambiguous:
+            attr_m = _XML_ATTR_NAME_RE.match(body, i)
+            if not attr_m:
+                return {}, True
+            attr_name = attr_m.group(0).lower()
+            i = attr_m.end()
+            while i < n and body[i].isspace():
+                i += 1
+            if i >= n:
+                return {}, True
+            if body[i] != "=":
+                return {}, True
+            i += 1
+            while i < n and body[i].isspace():
+                i += 1
+            if i >= n:
+                return {}, True
+            if body[i] not in ('"', "'"):
+                return {}, True
+            quote = body[i]
+            i += 1
+            end_q = body.find(quote, i)
+            if end_q < 0:
+                return {}, True
+            if end_q - tag_start > 16384:
+                return {}, True
+            val = body[i:end_q]
+            i = end_q + 1
+            if is_img:
+                if not _record_img_attr(attrs, attr_name, val):
+                    return {}, True
+        if not tag_closed and (not is_img or "md5" not in attrs):
             return {}, True
-        search_pos = abs_start + max(i, 1)
     return attrs, False
 
 
@@ -773,7 +828,7 @@ def _extract_image_meta_with_status(raw_text: str) -> tuple[dict[str, object] | 
                 if conflict:
                     break
     except ET.ParseError:
-        attrs, conflict = _parse_img_tag_attrs_fallback(body)
+        attrs, conflict = _parse_img_tag_attrs_fallback(body[start:])
     if conflict:
         return None, True
     if not attrs:
@@ -2037,8 +2092,11 @@ def _gather_dat_files(
                     if exclude_months and entry.name in exclude_months:
                         continue
                     d = Path(entry.path)
-                    if not wc._is_reparse_path(d) and d.is_dir():
-                        ym_dirs.append(d)
+                    try:
+                        if not wc._is_reparse_path(d) and d.is_dir():
+                            ym_dirs.append(d)
+                    except OSError:
+                        continue
         except OSError:
             return []
         ym_dirs.sort(key=lambda p: _ym_sort_key(p.name, target_ym_index))
@@ -2049,10 +2107,13 @@ def _gather_dat_files(
         if budget[0] <= 0:
             truncated[0] = True
             return files
-        if wc._is_reparse_path(ym_dir):
-            continue
-        img_dir = ym_dir / "Img"
-        if wc._is_reparse_path(img_dir) or not img_dir.is_dir():
+        try:
+            if wc._is_reparse_path(ym_dir):
+                continue
+            img_dir = ym_dir / "Img"
+            if wc._is_reparse_path(img_dir) or not img_dir.is_dir():
+                continue
+        except OSError:
             continue
         try:
             with os.scandir(img_dir) as it:
@@ -2240,15 +2301,14 @@ def _locate_and_decrypt_message(
     def _find_exact_md5_by_size(pool: list[Path]) -> Path | None:
         if not pool or not target_md5 or not _has_any_size_meta():
             return None
-        shortlist: list[tuple[float, str, Path]] = []
+        shortlist: list[tuple[int, float, str, Path]] = []
         for p in pool:
-            if _dat_variant_kind(p.name) == "thumb":
-                continue
+            is_thumb = 1 if _dat_variant_kind(p.name) == "thumb" else 0
             exp = _expected_sizes(p.name)
             if exp and (peek_dat_payload_sizes(p) & exp):
-                shortlist.append((_safe_diff(p), p.name.casefold(), p))
-        shortlist.sort(key=lambda item: (item[0], item[1]))
-        for _, _, candidate in shortlist:
+                shortlist.append((is_thumb, _safe_diff(p), p.name.casefold(), p))
+        shortlist.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, _, candidate in shortlist:
             ev, hit_budget = _inspect_candidate(candidate)
             if hit_budget:
                 return None
@@ -2259,11 +2319,15 @@ def _locate_and_decrypt_message(
     def _find_exact_md5_near(pool: list[Path]) -> Path | None:
         if not pool or not target_md5:
             return None
-        near = sorted(
+        non_thumbs = sorted(
             (p for p in pool if _dat_variant_kind(p.name) != "thumb"),
             key=lambda p: (_safe_diff(p), p.name.casefold()),
         )[:20]
-        for candidate in near:
+        thumbs = sorted(
+            (p for p in pool if _dat_variant_kind(p.name) == "thumb"),
+            key=lambda p: (_safe_diff(p), p.name.casefold()),
+        )[:20]
+        for candidate in non_thumbs + thumbs:
             ev, hit_budget = _inspect_candidate(candidate)
             if hit_budget:
                 return None
@@ -2272,7 +2336,7 @@ def _locate_and_decrypt_message(
         return None
 
     def _find_exact_size_fallback(month_pool: list[Path], other_pool: list[Path]) -> tuple[Path | None, str]:
-        if not _has_any_size_meta() or budget_exhausted or scan_truncated[0]:
+        if not _has_any_size_meta() or meta_unresolved or budget_exhausted or scan_truncated[0]:
             return None, ""
         # Evaluate eligible size candidates across both month and cross-month pools
         # together so equal-timestamp ties across months are never hidden, while
@@ -2316,24 +2380,32 @@ def _locate_and_decrypt_message(
             if contradicted:
                 continue
 
-            if kind == "thumb":
-                eligible.append((diff, _stem_key(candidate), candidate))
-                if best_diff is None:
-                    best_diff = diff
-                continue
-
             if target_md5:
                 if orig_md5 == target_md5:
                     return candidate, "exact_md5"
-                distinct_hd = kind == "hd" and hd_len is not None and hd_len != mid_len and orig_size == hd_len
+                distinct_hd = (
+                    kind == "hd"
+                    and mid_len is not None
+                    and hd_len is not None
+                    and hd_len != mid_len
+                    and orig_size == hd_len
+                )
                 distinct_hevc = (
                     kind == "mid"
                     and orig_fmt == "wxgf"
+                    and mid_len is not None
                     and hevc_mid_len is not None
                     and hevc_mid_len != mid_len
                     and orig_size == hevc_mid_len
                 )
-                if not (distinct_hd or distinct_hevc):
+                distinct_thumb = (
+                    kind == "thumb"
+                    and mid_len is not None
+                    and thumb_len is not None
+                    and thumb_len != mid_len
+                    and orig_size == thumb_len
+                )
+                if not (distinct_hd or distinct_hevc or distinct_thumb):
                     continue
 
             eligible.append((diff, _stem_key(candidate), candidate))
@@ -2349,6 +2421,7 @@ def _locate_and_decrypt_message(
             )
         return eligible[0][2], "exact_size"
 
+    meta_unresolved = bool(msg.get("meta_unresolved"))
     matched_file: Path | None = None
     match_method = ""
 
@@ -2369,7 +2442,7 @@ def _locate_and_decrypt_message(
             match_method = "exact_md5"
 
     # Tier 3: verified decrypted exact_size fallback across full eligible scope
-    if matched_file is None and _has_any_size_meta() and not budget_exhausted and not scan_truncated[0]:
+    if matched_file is None and _has_any_size_meta() and not meta_unresolved and not budget_exhausted and not scan_truncated[0]:
         other_pool = _get_other_months()
         if not scan_truncated[0]:
             matched_file, match_method = _find_exact_size_fallback(month_files, other_pool)
@@ -2381,11 +2454,15 @@ def _locate_and_decrypt_message(
                 f"消息 #{local_id} 的本地图片候选数量或解密次数达到预算上限，无法安全定位目标图片；"
                 "请缩小范围或使用 --dat 直接指定文件。"
             )
+        if meta_unresolved and not target_md5:
+            raise RuntimeError(
+                f"消息 #{local_id} 的图片元数据未完整解析，拒绝仅凭尺寸或时间戳猜测匹配；请使用 --dat 直接指定文件。"
+            )
         if not month_files:
             raise RuntimeError(
                 f"本地未找到该会话当月图片目录或缓存文件（msg/attach/{chat_hash}），可能尚未在电脑微信中下载该图。"
             )
-        has_identifying_meta = bool(target_md5 or _has_any_size_meta() or msg.get("meta_unresolved"))
+        has_identifying_meta = bool(target_md5 or _has_any_size_meta() or meta_unresolved)
         if not has_identifying_meta:
             proximity_candidates = sorted(
                 ((_safe_diff(p), p.name.casefold(), p) for p in month_files),
