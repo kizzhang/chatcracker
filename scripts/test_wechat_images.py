@@ -381,6 +381,8 @@ class WeChatImageTests(unittest.TestCase):
             "<msg><x/>",
             '<msg><img length="2048"/></wrong>',
             '<msg><img length="2048"/></MSG>',
+            '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"/></msg><img hdlength="2600"/>',
+            '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="1600"/></msg>trailing',
         ):
             self.assertEqual(img._extract_image_meta_with_status(bad_xml), (None, True, True))
         bom_cdata = '\ufeff<msg><![CDATA[user:\n<img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>]]></msg>'
@@ -496,6 +498,18 @@ class WeChatImageTests(unittest.TestCase):
             self.assertEqual(img.decrypt_dat_bytes(v2_zero_aes, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)["bytes"], jpg)
             self.assertEqual(img.decrypt_dat_bytes(v2_zero_xor, self.aes, [None], account_dir=account_dir, kvcomm_dir=kvcomm)["bytes"], jpg)
             self.assertEqual(img.decrypt_dat_bytes(bytes(v ^ 0xA7 for v in jpg), self.aes, [None])["bytes"], jpg)
+
+            # Zero-AES partial-tail BMP cannot independently verify XOR byte -> must fail closed (not corrupt pixels!)
+            bmp_1x1 = (
+                b"BM" + struct.pack("<III", 58, 0, 54)
+                + struct.pack("<IiiHHIIIIII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+                + b"\x00\x00\xff\x00"
+            )
+            v2_zero_aes_bmp = build_v2_or_v1_dat(
+                self.aes, bmp_1x1, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=0x04, aes_size=0, xor_size=4
+            )
+            with self.assertRaisesRegex(RuntimeError, "无法推断"):
+                img.decrypt_dat_bytes(v2_zero_aes_bmp, self.aes, [(self.v2_key, self.v2_xor)], account_dir=account_dir, kvcomm_dir=kvcomm)
 
     def test_v2_failure_never_leaks_uin_or_key_and_kvcomm_rejects_escapes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -937,6 +951,21 @@ class WeChatImageTests(unittest.TestCase):
                 )
             p_decoy_t.unlink()
             p_real_t.unlink()
+            # Near month boundary (Dec 2): standalone November thumbnail MUST NOT match via exact_size
+            dec2_time = int(datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+            p_nov_only = prev_dir / "nov_only_t.dat"
+            p_nov_only.write_bytes(build_v2_or_v1_dat(self.aes, thumb_a, magic=img.DAT_V2_MAGIC, key16=self.v2_key, xor_byte=self.v2_xor))
+            os.utime(p_nov_only, (dec2_time, dec2_time))
+            with self.assertRaisesRegex(RuntimeError, "未找到"):
+                img._locate_and_decrypt_message(
+                    {**msg_tier2, "send_time": dec2_time, "image_meta": {"thumb_length": len(thumb_a)}},
+                    chat_hash,
+                    account_dir,
+                    self.aes,
+                    [None],
+                    kvcomm_dir=kvcomm,
+                )
+            p_nov_only.unlink()
             prev_dir.rmdir()
             prev_dir.parent.rmdir()
 
@@ -1384,6 +1413,35 @@ class WeChatImageTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(len(list(out_part.iterdir())), 1)
 
+            # If cleanup of a failed partial write raises PermissionError, abort staging publication completely
+            out_abort = root / "out_abort"
+            writes[0] = 0
+            orig_unlink = Path.unlink
+
+            def deny_part_unlink(self_path, *a, **kw):
+                if self_path.name.endswith(".part"):
+                    raise PermissionError(13, "Access is denied", str(self_path))
+                return orig_unlink(self_path, *a, **kw)
+
+            with patch.object(Path, "open", fail_second_write), \
+                 patch.object(Path, "unlink", deny_part_unlink), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "清理失败"):
+                    q.dispatch(
+                        Namespace(
+                            command="image",
+                            decrypted_dir=str(snap),
+                            conversation_id="alice",
+                            limit=2,
+                            list_only=False,
+                            dat=None,
+                            out_dir=str(out_abort),
+                            kvcomm_dir=str(kvcomm),
+                            prefer="mid",
+                        )
+                    )
+            self.assertFalse(out_abort.exists())
+
             # 7. Dual-column metadata merge (partial message_content + zstd compress_content md5)
             #    AND end-to-end collector-to-matcher unresolved propagation:
             #    invalid UTF-8 secondary, truncated zstd primary, oversized XML, unsupported int
@@ -1457,9 +1515,10 @@ class WeChatImageTests(unittest.TestCase):
             #    --since excludes non-int timestamps
             import tracemalloc
             big_blob = b"Z" * (4 * 1024 * 1024)
-            nul_big_text = "\x00" + ("A" * (4 * 1024 * 1024))
+            nul_big_text = "\x00" + ("A" * (8 * 1024 * 1024))
             with writable(db / "contact/contact.db") as c:
                 c.execute("INSERT INTO contact VALUES(?,?,?)", (big_blob, big_blob, big_blob))
+                c.execute("INSERT INTO contact VALUES(?,?,?)", (nul_big_text, "BigNulNick", "BigNulRemark"))
             with writable(db / "session/session.db") as c:
                 c.execute("INSERT INTO SessionTable VALUES(?)", (big_blob,))
             with writable(db / "message/message_0.db") as c:
@@ -1488,6 +1547,12 @@ class WeChatImageTests(unittest.TestCase):
                     f"INSERT INTO {table} VALUES(24,2400,1,?,17,3,?,NULL)",
                     (send_time + 230, '<msg><img length="2048"/></MSG>'),
                 )
+            sqlite_dll = Path(sqlite3.__file__).resolve().parent.parent.parent / "DLLs" / "sqlite3.dll"
+            sqlite_lib = ctypes.CDLL(str(sqlite_dll)) if sqlite_dll.is_file() else None
+            if sqlite_lib is not None:
+                sqlite_lib.sqlite3_memory_highwater.argtypes = [ctypes.c_int]
+                sqlite_lib.sqlite3_memory_highwater.restype = ctypes.c_int64
+                sqlite_lib.sqlite3_memory_highwater(1)
             tracemalloc.start()
             try:
                 _, _, _, _, big_recs = img._collect_conversation_images(snap, "alice", local_id=19, limit=1)
@@ -1497,6 +1562,9 @@ class WeChatImageTests(unittest.TestCase):
             finally:
                 tracemalloc.stop()
             self.assertLess(peak_sql_blob, 2 * 1024 * 1024)
+            if sqlite_lib is not None:
+                # Default SQLite page cache is ~2 MiB; native highwater stays far below the 8 MiB NUL-TEXT cell
+                self.assertLess(sqlite_lib.sqlite3_memory_highwater(0), 4 * 1024 * 1024)
             self.assertEqual(hash_recs[0]["conversation_id"], "alice")
             self.assertEqual(hash_recs[0]["conversation_name"], "Alice Remark")
             self.assertTrue(big_recs[0]["meta_unresolved"])

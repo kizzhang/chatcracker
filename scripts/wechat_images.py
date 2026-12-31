@@ -756,10 +756,15 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
     elements_seen = 0
     attrs_seen = 0
     open_tags: list[str] = []
+    root_completed = False
     had_truncated_img = False
 
     while i < n:
         lt = body.find("<", i)
+        if root_completed:
+            between = body[i : lt if lt >= 0 else n]
+            if between.strip():
+                return {}, True, False
         if lt < 0:
             break
         i = lt
@@ -770,6 +775,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             i = end_c + 3
             continue
         if body.startswith("<![CDATA[", i):
+            if root_completed:
+                return {}, True, False
             end_cd = body.find("]]>", i + 9)
             if end_cd < 0:
                 return {}, True, False
@@ -782,6 +789,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             i = end_pi + 2
             continue
         if body.startswith("</", i):
+            if root_completed:
+                return {}, True, False
             close_m = _XML_ATTR_NAME_RE.match(body, i + 2)
             if not close_m:
                 return {}, True, False
@@ -794,9 +803,13 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             if not open_tags or open_tags[-1] != close_name:
                 return {}, True, False
             open_tags.pop()
+            if not open_tags:
+                root_completed = True
             i = j + 1
             continue
         if body.startswith("<!", i):
+            return {}, True, False
+        if root_completed:
             return {}, True, False
 
         name_m = _XML_ATTR_NAME_RE.match(body, i + 1)
@@ -890,6 +903,8 @@ def _parse_img_tag_attrs_fallback(body: str) -> tuple[dict[str, str], bool, bool
             had_truncated_img = True
         elif not self_closing:
             open_tags.append(raw_tag_name)
+        elif not open_tags:
+            root_completed = True
         if is_img:
             for k, v in tag_attrs.items():
                 if not _record_img_attr(attrs, k, v, malformed_ident):
@@ -1941,8 +1956,9 @@ def decrypt_dat_bytes(
                 raise ValueError("V1/V2 .dat 头部长度与文件大小不匹配")
             aes_enc = 0
             aes_pt = b""
-            if is_v2 and v2_key_box[0] is not None:
-                default_xor = v2_key_box[0][1]
+            # With aes_size == 0 there is no AES block authenticating an account key
+            # for this file; leave default_xor unset so partial-tail XOR requires
+            # independent format-footer or magic validation.
 
         raw_mid = dat[15 + aes_enc : len(dat) - xor_size] if xor_size > 0 else dat[15 + aes_enc :]
         xor_ct = dat[len(dat) - xor_size :] if xor_size > 0 else b""
@@ -1980,17 +1996,7 @@ def decrypt_dat_bytes(
                 else:
                     raise RuntimeError("无法验证 GIF 尾部 XOR 参数或图像结构损坏")
             else:
-                try:
-                    xor_b = infer_xor_tail_byte(head_fmt, xor_ct, default_xor)
-                except RuntimeError:
-                    if is_v2 and default_xor is None:
-                        uins = _extract_kvcomm_uins(kvcomm_dir)
-                        if len(uins) == 1:
-                            xor_b = int(uins[0]) & 0xFF
-                        else:
-                            raise
-                    else:
-                        raise
+                xor_b = infer_xor_tail_byte(head_fmt, xor_ct, default_xor)
                 xor_pt = _xor_bytes(xor_ct, xor_b)
         else:
             xor_pt = b""
@@ -2172,11 +2178,28 @@ def _sql_byte_len_expr(col: str) -> str:
 
 
 def _sql_bounded_id_expr(col: str, max_chars: int = 512, max_bytes: int = 1024) -> str:
-    """SQLite projection returning ``col`` only when type and byte/char size are bounded."""
+    """SQLite projection checking exact byte length BEFORE character counting or materialization."""
     bexpr = _sql_byte_len_expr(col)
     return (
-        f"CASE WHEN (typeof({col})='text' AND length({col})<={max_chars} AND {bexpr}<={max_bytes}) "
-        f"OR (typeof({col})='blob' AND length({col})<={max_bytes}) THEN {col} ELSE NULL END"
+        f"CASE WHEN typeof({col})='text' THEN "
+        f"(CASE WHEN {bexpr}<={max_bytes} THEN "
+        f"(CASE WHEN length({col})<={max_chars} THEN {col} ELSE NULL END) "
+        "ELSE NULL END) "
+        f"WHEN typeof({col})='blob' THEN "
+        f"(CASE WHEN length({col})<={max_bytes} THEN {col} ELSE NULL END) "
+        "ELSE NULL END"
+    )
+
+
+def _sql_content_over_expr(col: str) -> str:
+    """SQLite nested CASE checking exact byte length BEFORE character length for content columns."""
+    bexpr = _sql_byte_len_expr(col)
+    return (
+        f"(CASE WHEN typeof({col})='text' THEN "
+        f"(CASE WHEN {bexpr}>? THEN 1 WHEN length({col})>? THEN 1 ELSE 0 END) "
+        f"WHEN typeof({col})='blob' THEN "
+        f"(CASE WHEN length({col})>? THEN 1 ELSE 0 END) "
+        "ELSE 0 END)"
     )
 
 
@@ -2209,15 +2232,24 @@ def _lookup_contact_names_bounded(root: Path, usernames: set[str]) -> dict[str, 
     u_expr = _sql_bounded_id_expr("username")
     n_expr = _sql_bounded_id_expr("nick_name")
     r_expr = _sql_bounded_id_expr("remark")
+    u_bytes = _sql_byte_len_expr("username")
     with closing(backend.ro_open(root / "contact/contact.db")) as conn:
-        for offset in range(0, len(targets), 400):
-            batch = targets[offset : offset + 400]
-            placeholders = ",".join("?" for _ in batch)
+        for offset in range(0, len(targets), 200):
+            batch = targets[offset : offset + 200]
+            batch_blobs = [u.encode("utf-8") for u in batch]
+            ph = ",".join("?" for _ in batch)
+            # Nested CASE checks byte length BEFORE evaluating IN (...) so multi-megabyte
+            # TEXT/BLOB usernames never load overflow pages into SQLite native memory.
             sql = (
                 f"SELECT {u_expr},{n_expr},{r_expr} FROM contact "
-                f"WHERE typeof(username)='text' AND username IN ({placeholders})"
+                f"WHERE CASE "
+                f"WHEN typeof(username)='text' THEN "
+                f"(CASE WHEN {u_bytes}<=1024 THEN username IN ({ph}) ELSE 0 END) "
+                f"WHEN typeof(username)='blob' THEN "
+                f"(CASE WHEN length(username)<=1024 THEN username IN ({ph}) ELSE 0 END) "
+                f"ELSE 0 END"
             )
-            for raw_u, raw_nick, raw_remark in conn.execute(sql, batch):
+            for raw_u, raw_nick, raw_remark in conn.execute(sql, batch + batch_blobs):
                 if raw_u:
                     u_text = queries.as_text(raw_u)
                     names[u_text] = (
@@ -2282,8 +2314,11 @@ def _collect_conversation_images(
             srv_bytes = _sql_byte_len_expr("server_id")
             sql = (
                 "SELECT rowid,local_id,"
-                f"CASE WHEN typeof(server_id)='integer' THEN server_id "
-                f"WHEN typeof(server_id)='text' AND length(server_id)<=128 AND {srv_bytes}<=256 THEN server_id "
+                "CASE WHEN typeof(server_id)='integer' THEN server_id "
+                f"WHEN typeof(server_id)='text' THEN "
+                f"(CASE WHEN {srv_bytes}<=256 THEN "
+                "(CASE WHEN length(server_id)<=128 THEN server_id ELSE NULL END) "
+                "ELSE NULL END) "
                 "ELSE NULL END,"
                 "CASE WHEN typeof(real_sender_id)='integer' THEN real_sender_id ELSE NULL END,"
                 "CASE WHEN typeof(create_time)='integer' THEN create_time ELSE NULL END,"
@@ -2324,9 +2359,9 @@ def _collect_conversation_images(
         winners_by_shard.setdefault(entry[0], []).append(entry)
 
     max_blob_bytes = min(queries.ZSTD_MAX_OUTPUT, MAX_IMAGE_XML_CHARS * 4)
-    msg_bytes = _sql_byte_len_expr("message_content")
-    comp_bytes = _sql_byte_len_expr("compress_content")
     n2i_expr = _sql_bounded_id_expr("user_name")
+    msg_over_expr = _sql_content_over_expr("message_content")
+    comp_over_expr = _sql_content_over_expr("compress_content")
     record_by_key: dict[tuple[str, int], dict[str, object]] = {}
     selected_senders: set[str] = set()
     for shard, entries in winners_by_shard.items():
@@ -2344,31 +2379,23 @@ def _collect_conversation_images(
                         uname_txt = queries.as_text(raw_uname)
                         sender_map[rid_val] = uname_txt
                         selected_senders.add(uname_txt)
-            # Enforce BOTH char and exact byte limits inside SQLite BEFORE materializing
-            # TEXT/BLOB values in Python (handles embedded NULs and invalid UTF-8 continuations).
-            msg_over_expr = (
-                f"((typeof(message_content)='text' AND (length(message_content)>? OR {msg_bytes}>?)) "
-                "OR (typeof(message_content)='blob' AND length(message_content)>?))"
-            )
-            comp_over_expr = (
-                f"((typeof(compress_content)='text' AND (length(compress_content)>? OR {comp_bytes}>?)) "
-                "OR (typeof(compress_content)='blob' AND length(compress_content)>?))"
-            )
+            # Enforce exact byte length BEFORE char length inside SQLite so oversized
+            # TEXT/BLOB values never load overflow pages into SQLite or Python memory.
             body_sql = (
-                f"SELECT CASE WHEN {msg_over_expr} THEN 1 ELSE 0 END, "
-                f"CASE WHEN {msg_over_expr} THEN NULL ELSE message_content END, "
-                f"CASE WHEN {comp_over_expr} THEN 1 ELSE 0 END, "
-                f"CASE WHEN {comp_over_expr} THEN NULL ELSE compress_content END "
+                f"SELECT {msg_over_expr}, "
+                f"CASE WHEN {msg_over_expr}=1 THEN NULL ELSE message_content END, "
+                f"{comp_over_expr}, "
+                f"CASE WHEN {comp_over_expr}=1 THEN NULL ELSE compress_content END "
                 "FROM " + queries.quote(target_table) + " WHERE rowid=?"
             )
             for _, rowid, mid, row_local_id, server_id, real_sender_id, create_time in entries:
                 body_row = conn.execute(
                     body_sql,
                     (
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
-                        MAX_IMAGE_XML_CHARS, max_blob_bytes, max_blob_bytes,
+                        max_blob_bytes, MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        max_blob_bytes, MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        max_blob_bytes, MAX_IMAGE_XML_CHARS, max_blob_bytes,
+                        max_blob_bytes, MAX_IMAGE_XML_CHARS, max_blob_bytes,
                         rowid,
                     ),
                 ).fetchone()
@@ -2842,17 +2869,25 @@ def _locate_and_decrypt_message(
         # Evaluate eligible size candidates across both month and cross-month pools
         # together (including temporally eligible cross-month thumbnails for ambiguity
         # detection/veto) so equal-timestamp ties across months are never hidden, while
-        # requiring bounded temporal proximity (<= 7d) and refusing standalone cross-month
-        # thumbnail selection.
+        # requiring bounded temporal proximity (<= 7d) and checking the candidate's
+        # actual YYYY-MM folder against the message's local calendar month to prohibit
+        # standalone cross-month thumbnail selection even near month boundaries.
+        msg_calendar_ym: str | None = None
+        if has_valid_send_time:
+            try:
+                msg_calendar_ym = datetime.fromtimestamp(send_time, timezone.utc).astimezone().strftime("%Y-%m")
+            except (OSError, OverflowError, ValueError):
+                msg_calendar_ym = None
         shortlist: list[tuple[float, str, bool, Path]] = []
-        for is_month, pool in ((True, month_pool), (False, other_pool)):
+        for pool in (month_pool, other_pool):
             for p in pool:
                 diff = _safe_diff(p)
                 if diff > EXACT_SIZE_MAX_SKEW_SECONDS:
                     continue
                 exp = _expected_sizes(p.name)
                 if exp and (peek_dat_payload_sizes(p, error_flag=scan_truncated) & exp):
-                    shortlist.append((diff, p.name.casefold(), is_month, p))
+                    is_same_month = bool(msg_calendar_ym is not None and p.parent.parent.name == msg_calendar_ym)
+                    shortlist.append((diff, p.name.casefold(), is_same_month, p))
         if scan_truncated[0]:
             return None, ""
         shortlist.sort(key=lambda item: (item[0], item[1]))
@@ -3518,9 +3553,12 @@ def dispatch(args) -> int:
                     payload = res.pop("bytes")
                     assert isinstance(payload, bytes)
                     target_file = staging / filename
-                    written_file = target_file
-                    with target_file.open("xb") as stream:
+                    tmp_file = staging / f".{filename}.part"
+                    written_file = tmp_file
+                    with tmp_file.open("xb") as stream:
                         stream.write(payload)
+                    os.replace(tmp_file, target_file)
+                    written_file = None
                     used_names.add(filename)
                     res["output_path"] = str(out_dir_abs / filename)
                     res["output_bytes"] = len(payload)
@@ -3528,8 +3566,15 @@ def dispatch(args) -> int:
                     results.append(res)
                     decrypted_count += 1
                 except Exception as exc:
-                    if written_file is not None and written_file.exists():
-                        written_file.unlink()
+                    if written_file is not None:
+                        try:
+                            written_file.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as cleanup_exc:
+                            raise RuntimeError(
+                                f"写入失败后的临时文件清理失败，已中止发布输出目录：{cleanup_exc}"
+                            ) from exc
                     failed_count += 1
                     results.append(
                         {
